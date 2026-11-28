@@ -83,15 +83,20 @@ export async function createTaskSandbox(cfg: SandboxConfig, workspaceCwd: string
 					: { blockInternalRanges: true },
 		);
 
+		const guestWorkspace = "/tmp/workspace";
 		const vm = await VM.create({
-			sandbox: cfg.image ? { imagePath: cfg.image } : undefined,
+			sandbox: {
+				vmm: "krun",
+				...(cfg.image ? { imagePath: cfg.image } : {}),
+			},
+			rootfs: { mode: "readonly" },
 			memory: cfg.memory ?? "1G",
 			cpus: cfg.cpus ?? 2,
 			httpHooks,
 			allowWebSockets: !blockNetwork,
 			vfs: {
 				mounts: {
-					"/workspace": new RealFSProvider(root),
+					[guestWorkspace]: new RealFSProvider(root),
 				},
 			},
 		});
@@ -112,7 +117,7 @@ export async function createTaskSandbox(cfg: SandboxConfig, workspaceCwd: string
 					// Prefer bash when installed in the guest image, fall back transparently to /bin/sh
 					const shellCmd = `if command -v bash >/dev/null 2>&1; then exec bash -c "$1"; else exec /bin/sh -c "$1"; fi`;
 					const r = await vm.exec(["/bin/sh", "-c", shellCmd, "_", command], {
-						cwd: "/workspace",
+						cwd: guestWorkspace,
 						signal: ac.signal,
 					});
 					return {
