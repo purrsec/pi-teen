@@ -1,0 +1,34 @@
+{
+	"name": "@purrsec/pi-teen",
+	"version": "0.1.0",
+	"description": "Minimal headless Pi harness driven by YAML config for generating verified reasoning traces and SFT datasets",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"bin": {
+		"pi-teen": "./dist/cli.js"
+	},
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		}
+	},
+	"scripts": {
+		"clean": "node ../../scripts/package-files.mjs clean dist",
+		"build": "tsc -p tsconfig.build.json && node ../../scripts/package-files.mjs executable dist/cli.js"
+	},
+	"dependencies": {
+		"@earendil-works/pi-agent-core": "1.7.0",
+		"@earendil-works/pi-ai": "1.7.0",
+		"@earendil-works/pi-mcp": "1.7.0",
+		"@earendil-works/pi-schema": "1.7.0",
+		"yaml": "2.9.0"
+	},
+	"devDependencies": {
+		"@types/node": "22.19.19"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	}
+}

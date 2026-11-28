@@ -1,0 +1,269 @@
+import { readFileSync } from "node:fs";
+import { dirname, isAbsolute, resolve } from "node:path";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { Api, OpenAICompletionsCompat } from "@earendil-works/pi-ai";
+import YAML from "yaml";
+
+export interface TeacherConfig {
+	/** Provider name recorded in traces/models (e.g. "custom", "moonshot", "strata", "anthropic") */
+	provider: string;
+	/** Wire API protocol: "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai" */
+	api: Api;
+	/** Base URL of the LLM endpoint (e.g. "http://192.168.7.90:8081/v1" or "https://api.moonshot.ai/v1") */
+	base_url: string;
+	/** API key (supports ${ENV_VAR} interpolation) */
+	api_key?: string;
+	/** Served model ID */
+	model: string;
+	/** Optional display name */
+	name?: string;
+	/** Whether model supports reasoning/thinking tokens */
+	reasoning: boolean;
+	/** Thinking effort level: off | minimal | low | medium | high | xhigh | max */
+	thinking: ThinkingLevel;
+	/** Sampling temperature */
+	temperature: number;
+	/** Max output tokens per LLM turn */
+	max_tokens: number;
+	/** Context window size */
+	context_window: number;
+	/** Extra HTTP headers sent to the teacher endpoint */
+	headers?: Record<string, string>;
+	/** OpenAI-compatible protocol tweaks (supportsDeveloperRole, maxTokensField, thinkingFormat, etc.) */
+	compat?: OpenAICompletionsCompat;
+}
+
+export interface McpServerYamlConfig {
+	/** Transport type: "stdio" or "http" */
+	transport?: "stdio" | "http";
+	/** Stdio command */
+	command?: string;
+	/** Stdio arguments */
+	args?: string[];
+	/** Extra env vars for stdio server */
+	env?: Record<string, string>;
+	/** Working directory for stdio server */
+	cwd?: string;
+	/** HTTP/SSE endpoint URL */
+	url?: string;
+	/** Extra headers for HTTP MCP */
+	headers?: Record<string, string>;
+	/** Request timeout in ms */
+	timeout_ms?: number;
+}
+
+export interface SandboxConfig {
+	/** "host" runs bash directly in cwd; "docker" runs bash inside an isolated container */
+	mode: "host" | "docker";
+	/** Docker image when mode === "docker" (default: "ubuntu:24.04") */
+	image: string;
+	/** Docker network mode (default: "none" to block web/search cheating) */
+	network: string;
+	/** Optional extra docker flags */
+	extra_args?: string[];
+}
+
+export interface AgentYamlConfig {
+	/** Default working directory for single-task runs */
+	cwd?: string;
+	/** Base system prompt (overrides default coding/audit prompt if set) */
+	system_prompt?: string;
+	/** Extra text appended to the system prompt */
+	append_system_prompt?: string;
+	/** Allowed built-in tool names: read, write, edit, bash, grep, find, ls */
+	tools: string[];
+	/** Maximum assistant turns per task (loop protection) */
+	max_turns: number;
+	/** Hard wall-clock timeout per task in seconds */
+	timeout_s: number;
+	/** Paths to Pi skill files (.md) or directories containing skills */
+	skills: string[];
+	/** How skills are injected into the system prompt: "inline" (full skill text) or "index" (Pi catalog) */
+	skill_mode: "inline" | "index";
+	/** MCP servers to connect and expose as tools */
+	mcp_servers: Record<string, McpServerYamlConfig>;
+	/** Bash execution sandbox */
+	sandbox: SandboxConfig;
+}
+
+export interface RecordingConfig {
+	/** Save full raw Pi event/message JSONL per task in <output_dir>/sessions/<id>.jsonl */
+	save_raw_session: boolean;
+	/** Export SFT training JSONL to <output_dir>/sft.jsonl */
+	save_sft_jsonl: boolean;
+	/** Only export tasks whose external verifier passed (when a verifier is configured) */
+	only_verified_pass_for_sft: boolean;
+	/** Probability [0..1] of stripping the skill block from system prompt in exported SFT (Context Distillation) */
+	skill_dropout: number;
+	/** Deterministic seed for skill_dropout */
+	skill_dropout_seed: number;
+	/** Set train_mask=0 on system, user, and toolResult turns (1 only on assistant turns) */
+	mask_tool_results: boolean;
+	/** Max repeated identical tool calls before flagging loop=true */
+	max_repeated_tool_calls: number;
+}
+
+export interface TaskSpec {
+	id: string;
+	prompt: string;
+	cwd?: string;
+	skills?: string[];
+	domain?: string;
+	mode?: string;
+	thinking?: ThinkingLevel;
+	max_turns?: number;
+	timeout_s?: number;
+	/** External verifier command executed OUTSIDE the workspace after the agent finishes (exit 0 = pass) */
+	verifier?: string;
+	/** Private metadata stored only in manifest/oracle logs (never shown to agent) */
+	meta?: Record<string, unknown>;
+}
+
+export interface BatchConfig {
+	/** Path to a JSONL file of TaskSpec objects, or a directory containing <id>/task.json files */
+	tasks_path?: string;
+	/** Number of parallel task workers */
+	concurrency: number;
+	/** Skip tasks whose ID already appears in <output_dir>/manifest.jsonl */
+	resume: boolean;
+}
+
+export interface PiTeenConfig {
+	output_dir: string;
+	teacher: TeacherConfig;
+	agent: AgentYamlConfig;
+	recording: RecordingConfig;
+	batch: BatchConfig;
+	/** Optional default prompt for single-run mode */
+	prompt?: string;
+	/** Optional task ID for single-run mode */
+	task_id?: string;
+	/** Optional external verifier command for single-run mode */
+	verifier?: string;
+}
+
+const ENV_VAR_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}/g;
+
+function interpolateEnv(value: unknown): unknown {
+	if (typeof value === "string") {
+		return value.replace(ENV_VAR_RE, (_m, varName: string, fallback?: string) => {
+			const v = process.env[varName];
+			if (v !== undefined && v !== "") return v;
+			if (fallback !== undefined) return fallback;
+			return "";
+		});
+	}
+	if (Array.isArray(value)) {
+		return value.map((item) => interpolateEnv(item));
+	}
+	if (value !== null && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+			out[k] = interpolateEnv(v);
+		}
+		return out;
+	}
+	return value;
+}
+
+function resolveMaybeRelative(baseDir: string, p: string): string {
+	return isAbsolute(p) ? p : resolve(baseDir, p);
+}
+
+export function loadPiTeenConfig(configPath: string): PiTeenConfig {
+	const absConfigPath = resolve(configPath);
+	const configDir = dirname(absConfigPath);
+	const rawText = readFileSync(absConfigPath, "utf-8");
+	const parsed = interpolateEnv(YAML.parse(rawText)) as Record<string, unknown>;
+	if (!parsed || typeof parsed !== "object") {
+		throw new Error(`Invalid YAML configuration in ${absConfigPath}`);
+	}
+
+	const outputDirRaw = parsed.output_dir;
+	if (typeof outputDirRaw !== "string" || !outputDirRaw.trim()) {
+		throw new Error(`Missing required field "output_dir" in ${absConfigPath}`);
+	}
+
+	const t = (parsed.teacher ?? {}) as Record<string, unknown>;
+	if (typeof t.model !== "string" || !t.model.trim()) {
+		throw new Error(`Missing required field "teacher.model" in ${absConfigPath}`);
+	}
+	if (typeof t.base_url !== "string" || !t.base_url.trim()) {
+		throw new Error(`Missing required field "teacher.base_url" in ${absConfigPath}`);
+	}
+
+	const teacher: TeacherConfig = {
+		provider: typeof t.provider === "string" && t.provider.trim() ? t.provider.trim() : "custom",
+		api: (typeof t.api === "string" && t.api.trim() ? t.api.trim() : "openai-completions") as Api,
+		base_url: t.base_url.trim(),
+		api_key: typeof t.api_key === "string" && t.api_key.length > 0 ? t.api_key : undefined,
+		model: t.model.trim(),
+		name: typeof t.name === "string" ? t.name : undefined,
+		reasoning: typeof t.reasoning === "boolean" ? t.reasoning : true,
+		thinking: (typeof t.thinking === "string" ? t.thinking : "high") as ThinkingLevel,
+		temperature: typeof t.temperature === "number" ? t.temperature : 0.2,
+		max_tokens: typeof t.max_tokens === "number" ? t.max_tokens : 8192,
+		context_window: typeof t.context_window === "number" ? t.context_window : 131072,
+		headers: t.headers && typeof t.headers === "object" ? (t.headers as Record<string, string>) : undefined,
+		compat: t.compat && typeof t.compat === "object" ? (t.compat as OpenAICompletionsCompat) : undefined,
+	};
+
+	const a = (parsed.agent ?? {}) as Record<string, unknown>;
+	const s = (a.sandbox ?? {}) as Record<string, unknown>;
+	const rawSkills = Array.isArray(a.skills) ? (a.skills as string[]) : [];
+
+	const agent: AgentYamlConfig = {
+		cwd: typeof a.cwd === "string" && a.cwd.trim() ? resolveMaybeRelative(configDir, a.cwd.trim()) : undefined,
+		system_prompt: typeof a.system_prompt === "string" ? a.system_prompt : undefined,
+		append_system_prompt: typeof a.append_system_prompt === "string" ? a.append_system_prompt : undefined,
+		tools: Array.isArray(a.tools)
+			? (a.tools as string[]).map(String)
+			: ["read", "bash", "edit", "write", "grep", "find", "ls"],
+		max_turns: typeof a.max_turns === "number" ? a.max_turns : 12,
+		timeout_s: typeof a.timeout_s === "number" ? a.timeout_s : 300,
+		skills: rawSkills.map((p) => resolveMaybeRelative(configDir, String(p))),
+		skill_mode: a.skill_mode === "index" ? "index" : "inline",
+		mcp_servers:
+			a.mcp_servers && typeof a.mcp_servers === "object"
+				? (a.mcp_servers as Record<string, McpServerYamlConfig>)
+				: {},
+		sandbox: {
+			mode: s.mode === "docker" ? "docker" : "host",
+			image: typeof s.image === "string" && s.image.trim() ? s.image.trim() : "ubuntu:24.04",
+			network: typeof s.network === "string" && s.network.trim() ? s.network.trim() : "none",
+			extra_args: Array.isArray(s.extra_args) ? (s.extra_args as string[]).map(String) : undefined,
+		},
+	};
+
+	const r = (parsed.recording ?? {}) as Record<string, unknown>;
+	const recording: RecordingConfig = {
+		save_raw_session: r.save_raw_session !== false,
+		save_sft_jsonl: r.save_sft_jsonl !== false,
+		only_verified_pass_for_sft: r.only_verified_pass_for_sft !== false,
+		skill_dropout: typeof r.skill_dropout === "number" ? r.skill_dropout : 0.8,
+		skill_dropout_seed: typeof r.skill_dropout_seed === "number" ? r.skill_dropout_seed : 42,
+		mask_tool_results: r.mask_tool_results !== false,
+		max_repeated_tool_calls: typeof r.max_repeated_tool_calls === "number" ? r.max_repeated_tool_calls : 3,
+	};
+
+	const b = (parsed.batch ?? {}) as Record<string, unknown>;
+	const batch: BatchConfig = {
+		tasks_path:
+			typeof b.tasks_path === "string" && b.tasks_path.trim()
+				? resolveMaybeRelative(configDir, b.tasks_path.trim())
+				: undefined,
+		concurrency: typeof b.concurrency === "number" && b.concurrency > 0 ? Math.floor(b.concurrency) : 1,
+		resume: b.resume !== false,
+	};
+
+	return {
+		output_dir: resolveMaybeRelative(configDir, outputDirRaw.trim()),
+		teacher,
+		agent,
+		recording,
+		batch,
+		prompt: typeof parsed.prompt === "string" ? parsed.prompt : undefined,
+		task_id: typeof parsed.task_id === "string" ? parsed.task_id : undefined,
+		verifier: typeof parsed.verifier === "string" ? parsed.verifier : undefined,
+	};
+}

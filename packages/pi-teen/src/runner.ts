@@ -1,0 +1,214 @@
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
+import { streamSimple } from "@earendil-works/pi-ai/compat";
+import type { PiTeenConfig, TaskSpec } from "./config.ts";
+import { connectMcpServers } from "./mcp.ts";
+import { buildTeacherModel } from "./model.ts";
+import { recordTaskOutput, type TaskRunOutcome, type VerifierResult } from "./recorder.ts";
+import { formatSkillsSection, loadSkills } from "./skills.ts";
+import { createHeadlessTools } from "./tools.ts";
+
+const DEFAULT_SYSTEM_PROMPT = [
+	"You are an expert technical & security engineer working inside an isolated workspace.",
+	"Always inspect files and verify hypotheses with the available tools before concluding.",
+	"Before each tool call, state concisely why you are invoking it and what you expect to verify.",
+	"Be precise, minimal, and evidence-grounded.",
+].join("\n");
+
+function runExternalVerifier(command: string, workspaceDir: string, timeoutMs = 120_000): Promise<VerifierResult> {
+	return new Promise((resolvePromise) => {
+		const child = spawn("bash", ["-c", command], {
+			cwd: workspaceDir,
+			stdio: ["ignore", "pipe", "pipe"],
+			env: { ...process.env, PI_TEEN_WORKSPACE: workspaceDir },
+		});
+		let out = "";
+		const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+		child.stdout.on("data", (d: Buffer) => {
+			out += d.toString("utf-8");
+		});
+		child.stderr.on("data", (d: Buffer) => {
+			out += d.toString("utf-8");
+		});
+		child.on("error", (err) => {
+			clearTimeout(timer);
+			resolvePromise({ ran: true, passed: false, exitCode: -1, output: err.message });
+		});
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			resolvePromise({
+				ran: true,
+				passed: code === 0,
+				exitCode: code,
+				output: out.trim().slice(0, 4000),
+			});
+		});
+	});
+}
+
+export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<TaskRunOutcome> {
+	const t0 = Date.now();
+	const cwd = resolve(task.cwd ?? cfg.agent.cwd ?? process.cwd());
+	const skillPaths = [...cfg.agent.skills, ...(task.skills ?? [])];
+	const skills = loadSkills(skillPaths);
+	const skillBlock = formatSkillsSection(skills, cfg.agent.skill_mode);
+
+	const systemPrompt = [
+		cfg.agent.system_prompt ?? DEFAULT_SYSTEM_PROMPT,
+		cfg.agent.append_system_prompt ?? "",
+		skillBlock,
+	]
+		.filter((s) => s.trim().length > 0)
+		.join("\n\n");
+
+	const builtinTools = createHeadlessTools({
+		cwd,
+		enabledTools: cfg.agent.tools,
+		sandbox: cfg.agent.sandbox,
+		confineToCwd: true,
+	});
+
+	const mcpRuntime = await connectMcpServers(cfg.agent.mcp_servers);
+	const allTools = [...builtinTools, ...mcpRuntime.tools];
+	const model = buildTeacherModel(cfg.teacher);
+	const maxTurns = task.max_turns ?? cfg.agent.max_turns;
+	const timeoutMs = (task.timeout_s ?? cfg.agent.timeout_s) * 1000;
+
+	let turns = 0;
+	let timedOut = false;
+	let runError: string | undefined;
+	const events: AgentEvent[] = [];
+
+	const agent = new Agent({
+		initialState: {
+			systemPrompt,
+			model,
+			thinkingLevel: task.thinking ?? cfg.teacher.thinking,
+			tools: allTools,
+		},
+		streamFn: (m, ctx, opts) =>
+			streamSimple(m, ctx, {
+				...opts,
+				temperature: cfg.teacher.temperature,
+				maxTokens: cfg.teacher.max_tokens,
+			}),
+		getApiKey: () => cfg.teacher.api_key,
+		finishTurn: () => {
+			turns++;
+			if (turns >= maxTurns) {
+				return { action: "end" };
+			}
+			return undefined;
+		},
+	});
+
+	agent.subscribe((ev) => {
+		events.push(ev);
+	});
+
+	const timer = setTimeout(() => {
+		timedOut = true;
+		agent.abort();
+	}, timeoutMs);
+
+	try {
+		await agent.prompt(task.prompt);
+		if (agent.state.errorMessage && !timedOut) {
+			runError = agent.state.errorMessage;
+		}
+	} catch (err) {
+		if (!timedOut) {
+			runError = err instanceof Error ? err.message : String(err);
+		}
+	} finally {
+		clearTimeout(timer);
+		await mcpRuntime.close();
+	}
+
+	const verifierCmd = task.verifier ?? cfg.verifier;
+	const verifier: VerifierResult = verifierCmd
+		? await runExternalVerifier(verifierCmd, cwd)
+		: { ran: false, passed: false, exitCode: null, output: "" };
+
+	return recordTaskOutput(cfg, task, agent.state.messages, events, {
+		turns,
+		durationMs: Date.now() - t0,
+		verifier,
+		timedOut,
+		error: runError,
+		skillsLoaded: skills.map((s) => s.name),
+		mcpToolsCount: mcpRuntime.tools.length,
+	});
+}
+
+export function loadTasksFromPath(tasksPath: string): TaskSpec[] {
+	const abs = resolve(tasksPath);
+	const st = statSync(abs);
+	if (st.isFile()) {
+		return readFileSync(abs, "utf-8")
+			.split("\n")
+			.map((l) => l.trim())
+			.filter(Boolean)
+			.map((l) => JSON.parse(l) as TaskSpec);
+	}
+	// Directory containing <case_id>/task.json
+	const tasks: TaskSpec[] = [];
+	for (const entry of readdirSync(abs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+		if (!entry.isDirectory()) continue;
+		const tj = join(abs, entry.name, "task.json");
+		if (existsSync(tj)) {
+			const spec = JSON.parse(readFileSync(tj, "utf-8")) as TaskSpec;
+			if (!spec.cwd) spec.cwd = join(abs, entry.name);
+			tasks.push(spec);
+		}
+	}
+	return tasks;
+}
+
+function loadCompletedTaskIds(outputDir: string): Set<string> {
+	const manifest = join(outputDir, "manifest.jsonl");
+	if (!existsSync(manifest)) return new Set();
+	const ids = new Set<string>();
+	for (const line of readFileSync(manifest, "utf-8").split("\n")) {
+		const t = line.trim();
+		if (!t) continue;
+		try {
+			const row = JSON.parse(t) as { taskId?: string };
+			if (row.taskId) ids.add(row.taskId);
+		} catch {
+			// ignore partial line
+		}
+	}
+	return ids;
+}
+
+export async function runBatch(cfg: PiTeenConfig, tasks: TaskSpec[]): Promise<TaskRunOutcome[]> {
+	const done = cfg.batch.resume ? loadCompletedTaskIds(cfg.output_dir) : new Set<string>();
+	const pending = tasks.filter((t) => !done.has(t.id));
+	if (done.size > 0) {
+		console.error(`[pi-teen] Resuming: skipping ${tasks.length - pending.length} already-completed task(s), ${pending.length} remaining`);
+	}
+
+	const outcomes: TaskRunOutcome[] = [];
+	let nextIdx = 0;
+	const concurrency = Math.max(1, cfg.batch.concurrency);
+
+	const worker = async () => {
+		while (true) {
+			const idx = nextIdx++;
+			if (idx >= pending.length) return;
+			const task = pending[idx];
+			console.error(`[pi-teen] [${idx + 1}/${pending.length}] START ${task.id}`);
+			const out = await runSingleTask(cfg, task);
+			outcomes.push(out);
+			console.error(
+				`[pi-teen] [${idx + 1}/${pending.length}] DONE  ${task.id} status=${out.status} turns=${out.turns} tools=${out.toolCalls} sft=${out.exportedToSft} (${(out.durationMs / 1000).toFixed(1)}s)`,
+			);
+		}
+	};
+
+	await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, pending.length)) }, () => worker()));
+	return outcomes;
+}

@@ -1,0 +1,263 @@
+import { createHash } from "node:crypto";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { PiTeenConfig, TaskSpec } from "./config.ts";
+import { stripSkillsSection } from "./skills.ts";
+
+export interface VerifierResult {
+	ran: boolean;
+	passed: boolean;
+	exitCode: number | null;
+	output: string;
+}
+
+export interface TaskRunOutcome {
+	taskId: string;
+	status: "pass" | "fail" | "unverified" | "loop" | "timeout" | "error";
+	turns: number;
+	toolCalls: number;
+	repeatedToolCalls: number;
+	durationMs: number;
+	inputTokens: number;
+	outputTokens: number;
+	verifier: VerifierResult;
+	sessionPath?: string;
+	exportedToSft: boolean;
+	skillDroppedInSft: boolean;
+	error?: string;
+}
+
+export interface SftTurn {
+	role: "system" | "user" | "assistant" | "tool";
+	content: string;
+	thinking?: string;
+	tool_calls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+	tool_call_id?: string;
+	name?: string;
+	is_error?: boolean;
+	/** 1 = compute SFT loss on this turn; 0 = masked out (system, user, toolResult) */
+	train_mask: 0 | 1;
+}
+
+function deterministicDropout(taskId: string, seed: number, rate: number): boolean {
+	if (rate <= 0) return false;
+	if (rate >= 1) return true;
+	const h = createHash("sha256").update(`${seed}:${taskId}`).digest();
+	const u = h.readUInt32BE(0) / 0xffffffff;
+	return u < rate;
+}
+
+export function detectToolLoop(messages: AgentMessage[], maxRepeats: number): {
+	totalToolCalls: number;
+	maxRepeatCount: number;
+	isLoop: boolean;
+} {
+	const counts = new Map<string, number>();
+	let total = 0;
+	let maxSeen = 0;
+
+	for (const msg of messages) {
+		if (msg.role !== "assistant") continue;
+		const am = msg as AssistantMessage;
+		for (const block of am.content) {
+			if (block.type !== "toolCall") continue;
+			total++;
+			const sig = `${block.name}:${JSON.stringify(block.arguments)}`;
+			const next = (counts.get(sig) ?? 0) + 1;
+			counts.set(sig, next);
+			if (next > maxSeen) maxSeen = next;
+		}
+	}
+
+	return {
+		totalToolCalls: total,
+		maxRepeatCount: maxSeen,
+		isLoop: maxRepeats > 0 && maxSeen >= maxRepeats,
+	};
+}
+
+function extractText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter((b): b is { type: "text"; text: string } => Boolean(b && b.type === "text" && typeof b.text === "string"))
+		.map((b) => b.text)
+		.join("\n")
+		.trim();
+}
+
+export function convertMessagesToSft(
+	messages: AgentMessage[],
+	opts: { dropSkills: boolean; maskToolResults: boolean },
+): SftTurn[] {
+	const out: SftTurn[] = [];
+	for (const msg of messages) {
+		if (msg.role === "system") {
+			const rawSys = typeof msg.content === "string" ? msg.content : extractText(msg.content);
+			const content = opts.dropSkills ? stripSkillsSection(rawSys) : rawSys;
+			out.push({ role: "system", content, train_mask: 0 });
+		} else if (msg.role === "user") {
+			out.push({ role: "user", content: extractText(msg.content), train_mask: 0 });
+		} else if (msg.role === "assistant") {
+			const am = msg as AssistantMessage;
+			const thinkingParts: string[] = [];
+			const textParts: string[] = [];
+			const toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
+			for (const block of am.content) {
+				if (block.type === "thinking") thinkingParts.push(block.thinking);
+				else if (block.type === "text") textParts.push(block.text);
+				else if (block.type === "toolCall") {
+					toolCalls.push({
+						id: block.id,
+						name: block.name,
+						arguments: (block.arguments ?? {}) as Record<string, unknown>,
+					});
+				}
+			}
+			const turn: SftTurn = {
+				role: "assistant",
+				content: textParts.join("\n").trim(),
+				train_mask: 1,
+			};
+			if (thinkingParts.length > 0) turn.thinking = thinkingParts.join("\n").trim();
+			if (toolCalls.length > 0) turn.tool_calls = toolCalls;
+			out.push(turn);
+		} else if (msg.role === "toolResult") {
+			const tr = msg as ToolResultMessage;
+			out.push({
+				role: "tool",
+				tool_call_id: tr.toolCallId,
+				name: tr.toolName,
+				content: extractText(tr.content),
+				is_error: tr.isError,
+				train_mask: opts.maskToolResults ? 0 : 1,
+			});
+		}
+	}
+	return out;
+}
+
+export function recordTaskOutput(
+	cfg: PiTeenConfig,
+	task: TaskSpec,
+	messages: AgentMessage[],
+	events: unknown[],
+	meta: {
+		turns: number;
+		durationMs: number;
+		verifier: VerifierResult;
+		timedOut: boolean;
+		error?: string;
+		skillsLoaded: string[];
+		mcpToolsCount: number;
+	},
+): TaskRunOutcome {
+	mkdirSync(cfg.output_dir, { recursive: true });
+	const sessionsDir = join(cfg.output_dir, "sessions");
+	mkdirSync(sessionsDir, { recursive: true });
+
+	let inputTokens = 0;
+	let outputTokens = 0;
+	for (const m of messages) {
+		if (m.role === "assistant") {
+			const u = (m as AssistantMessage).usage;
+			if (u) {
+				inputTokens += u.input ?? 0;
+				outputTokens += u.output ?? 0;
+			}
+		}
+	}
+
+	const loopCheck = detectToolLoop(messages, cfg.recording.max_repeated_tool_calls);
+	let status: TaskRunOutcome["status"];
+	if (meta.error) status = "error";
+	else if (meta.timedOut) status = "timeout";
+	else if (loopCheck.isLoop) status = "loop";
+	else if (meta.verifier.ran) status = meta.verifier.passed ? "pass" : "fail";
+	else status = "unverified";
+
+	let sessionPath: string | undefined;
+	if (cfg.recording.save_raw_session) {
+		const safeId = task.id.replace(/[^a-zA-Z0-9._-]/g, "_");
+		sessionPath = join(sessionsDir, `${safeId}.jsonl`);
+		const lines = [
+			JSON.stringify({
+				type: "session_header",
+				version: "pi-teen/1",
+				task_id: task.id,
+				domain: task.domain ?? null,
+				mode: task.mode ?? null,
+				teacher: {
+					provider: cfg.teacher.provider,
+					api: cfg.teacher.api,
+					model: cfg.teacher.model,
+					base_url: cfg.teacher.base_url,
+					thinking: task.thinking ?? cfg.teacher.thinking,
+				},
+				skills_used: meta.skillsLoaded,
+				mcp_tools_count: meta.mcpToolsCount,
+				status,
+				verifier: meta.verifier,
+				turns: meta.turns,
+				duration_ms: meta.durationMs,
+				usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+				timestamp: new Date().toISOString(),
+			}),
+			...messages.map((m) => JSON.stringify({ type: "message", message: m })),
+			JSON.stringify({ type: "trace_summary", event_count: events.length }),
+		];
+		writeFileSync(sessionPath, `${lines.join("\n")}\n`, "utf-8");
+	}
+
+	const shouldExportSft =
+		cfg.recording.save_sft_jsonl &&
+		status !== "error" &&
+		status !== "timeout" &&
+		status !== "loop" &&
+		(!cfg.recording.only_verified_pass_for_sft || !meta.verifier.ran || meta.verifier.passed);
+
+	let skillDropped = false;
+	if (shouldExportSft) {
+		skillDropped =
+			meta.skillsLoaded.length > 0 &&
+			deterministicDropout(task.id, cfg.recording.skill_dropout_seed, cfg.recording.skill_dropout);
+		const sftTurns = convertMessagesToSft(messages, {
+			dropSkills: skillDropped,
+			maskToolResults: cfg.recording.mask_tool_results,
+		});
+		const record = {
+			id: task.id,
+			domain: task.domain ?? null,
+			mode: task.mode ?? null,
+			teacher_model: cfg.teacher.model,
+			thinking_level: task.thinking ?? cfg.teacher.thinking,
+			skills_applied_at_teacher: meta.skillsLoaded,
+			skill_dropped: skillDropped,
+			verifier_status: status,
+			turns: meta.turns,
+			tool_calls: loopCheck.totalToolCalls,
+			messages: sftTurns,
+		};
+		appendFileSync(join(cfg.output_dir, "sft.jsonl"), `${JSON.stringify(record)}\n`, "utf-8");
+	}
+
+	const outcome: TaskRunOutcome = {
+		taskId: task.id,
+		status,
+		turns: meta.turns,
+		toolCalls: loopCheck.totalToolCalls,
+		repeatedToolCalls: loopCheck.maxRepeatCount,
+		durationMs: meta.durationMs,
+		inputTokens,
+		outputTokens,
+		verifier: meta.verifier,
+		sessionPath,
+		exportedToSft: shouldExportSft,
+		skillDroppedInSft: skillDropped,
+		error: meta.error,
+	};
+	appendFileSync(join(cfg.output_dir, "manifest.jsonl"), `${JSON.stringify(outcome)}\n`, "utf-8");
+	return outcome;
+}

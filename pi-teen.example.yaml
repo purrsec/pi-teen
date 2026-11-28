@@ -1,0 +1,65 @@
+# pi-teen — Exemple de configuration YAML
+# Utilisation :
+#   pi-teen --config pi-teen.example.yaml --prompt "Audite src/main.c"
+#   pi-teen --config pi-teen.example.yaml --tasks ./tasks.jsonl
+
+# Dossier où toutes les sessions brutes, manifests et traces SFT seront enregistrés
+output_dir: ./out/traces
+
+# Endpoint LLM Teacher (supporte tout provider custom OpenAI-compatible, Anthropic, Google…)
+teacher:
+  provider: custom-teacher
+  api: openai-completions                # openai-completions | openai-responses | anthropic-messages | google-generative-ai
+  base_url: http://192.168.7.90:8081/v1  # ex. https://api.moonshot.ai/v1 ou endpoint Strata/vLLM
+  api_key: ${TEACHER_API_KEY}            # interpolé depuis l'environnement (ou valeur directe)
+  model: inkling-2-mini-sq-20-uncensor3d
+  reasoning: true
+  thinking: high                         # off | minimal | low | medium | high
+  temperature: 0.2
+  max_tokens: 8192
+  context_window: 131072
+  # headers:
+  #   X-Custom-Header: value
+  # compat:
+  #   supportsDeveloperRole: false
+  #   maxTokensField: max_tokens
+
+agent:
+  cwd: ./workspace
+  tools: [read, bash, edit, write, grep, find, ls]
+  max_turns: 12
+  timeout_s: 300
+  # Skills injectés au Teacher (et retirés selon recording.skill_dropout à l'export SFT)
+  skill_mode: inline                     # inline | index
+  skills: []
+  #  - ./skills/c-kernel-audit.md
+
+  # Serveurs MCP conservés actifs (stdio ou http)
+  mcp_servers: {}
+  #  z3:
+  #    transport: stdio
+  #    command: python3
+  #    args: ["-m", "z3_mcp"]
+  #  lean:
+  #    transport: stdio
+  #    command: lean-beam-mcp
+
+  # Sandbox d'exécution pour l'outil bash (recommandé : docker + network: none contre la triche Web)
+  sandbox:
+    mode: host                           # host | docker
+    image: ubuntu:24.04
+    network: none
+
+recording:
+  save_raw_session: true                 # -> <output_dir>/sessions/<task_id>.jsonl
+  save_sft_jsonl: true                   # -> <output_dir>/sft.jsonl
+  only_verified_pass_for_sft: true       # n'exporte en SFT que les PASS (si verifier présent)
+  skill_dropout: 0.8                     # 80 % des traces SFT exportées SANS le texte du skill
+  skill_dropout_seed: 42
+  mask_tool_results: true                # train_mask=0 sur system/user/toolResult, 1 sur assistant
+  max_repeated_tool_calls: 3             # détecte et rejette les boucles d'outils
+
+batch:
+  # tasks_path: ./tasks.jsonl            # fichier JSONL ou dossier contenant */task.json
+  concurrency: 2
+  resume: true                           # saute les task_id déjà présents dans manifest.jsonl
