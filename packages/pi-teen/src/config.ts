@@ -53,12 +53,23 @@ export interface McpServerYamlConfig {
 }
 
 export interface SandboxConfig {
-	/** "host" runs bash directly in cwd; "docker" runs bash inside an isolated container */
-	mode: "host" | "docker";
-	/** Docker image when mode === "docker" (default: "ubuntu:24.04") */
-	image: string;
-	/** Docker network mode (default: "none" to block web/search cheating) */
+	/**
+	 * Execution backend for the `bash` tool:
+	 * - "gondolin": persistent local Linux microVM (libkrun/KVM, zero Docker daemon, harness pass-through)
+	 * - "docker": disposable container per command
+	 * - "host": direct bash in workspace cwd
+	 */
+	mode: "host" | "gondolin" | "docker";
+	/** Optional image selector / path (Gondolin asset dir or tag, or Docker image) */
+	image?: string;
+	/** Network policy ("none" blocks all outbound internet access to prevent web-search cheating) */
 	network: string;
+	/** Optional allowlisted hosts when mode === "gondolin" and network !== "none" */
+	allowed_hosts?: string[];
+	/** MicroVM memory size for gondolin (default: "1G") */
+	memory?: string;
+	/** MicroVM vCPU count for gondolin (default: 2) */
+	cpus?: number;
 	/** Optional extra docker flags */
 	extra_args?: string[];
 }
@@ -228,9 +239,12 @@ export function loadPiTeenConfig(configPath: string): PiTeenConfig {
 				? (a.mcp_servers as Record<string, McpServerYamlConfig>)
 				: {},
 		sandbox: {
-			mode: s.mode === "docker" ? "docker" : "host",
-			image: typeof s.image === "string" && s.image.trim() ? s.image.trim() : "ubuntu:24.04",
+			mode: s.mode === "gondolin" ? "gondolin" : s.mode === "docker" ? "docker" : "host",
+			image: typeof s.image === "string" && s.image.trim() ? s.image.trim() : undefined,
 			network: typeof s.network === "string" && s.network.trim() ? s.network.trim() : "none",
+			allowed_hosts: Array.isArray(s.allowed_hosts) ? (s.allowed_hosts as string[]).map(String) : undefined,
+			memory: typeof s.memory === "string" && s.memory.trim() ? s.memory.trim() : undefined,
+			cpus: typeof s.cpus === "number" && s.cpus > 0 ? Math.floor(s.cpus) : undefined,
 			extra_args: Array.isArray(s.extra_args) ? (s.extra_args as string[]).map(String) : undefined,
 		},
 	};

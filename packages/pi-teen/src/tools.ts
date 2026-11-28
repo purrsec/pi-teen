@@ -1,9 +1,8 @@
-import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
-import type { SandboxConfig } from "./config.ts";
+import type { TaskSandbox } from "./sandbox.ts";
 
 const MAX_TOOL_OUTPUT_CHARS = 32_000;
 
@@ -24,54 +23,10 @@ function resolveInsideWorkspace(workspaceRoot: string, rawPath: string): string 
 	return target;
 }
 
-function runCommand(
-	cmd: string,
-	args: string[],
-	cwd: string,
-	timeoutMs: number,
-	signal?: AbortSignal,
-): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }> {
-	return new Promise((resolvePromise) => {
-		const child = spawn(cmd, args, {
-			cwd,
-			stdio: ["ignore", "pipe", "pipe"],
-			env: { ...process.env },
-		});
-		let stdout = "";
-		let stderr = "";
-		let timedOut = false;
-
-		const timer = setTimeout(() => {
-			timedOut = true;
-			child.kill("SIGKILL");
-		}, timeoutMs);
-
-		const onAbort = () => child.kill("SIGKILL");
-		signal?.addEventListener("abort", onAbort, { once: true });
-
-		child.stdout.on("data", (chunk: Buffer) => {
-			stdout += chunk.toString("utf-8");
-		});
-		child.stderr.on("data", (chunk: Buffer) => {
-			stderr += chunk.toString("utf-8");
-		});
-		child.on("error", (err) => {
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", onAbort);
-			resolvePromise({ exitCode: -1, stdout, stderr: `${stderr}\n${err.message}`, timedOut });
-		});
-		child.on("close", (code) => {
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", onAbort);
-			resolvePromise({ exitCode: code, stdout, stderr, timedOut });
-		});
-	});
-}
-
 export interface HeadlessToolsOptions {
 	cwd: string;
 	enabledTools: string[];
-	sandbox: SandboxConfig;
+	sandbox: TaskSandbox;
 	/** Restrict read/write/edit/grep/find/ls strictly inside cwd (recommended for anti-cheating) */
 	confineToCwd?: boolean;
 }
@@ -177,44 +132,14 @@ export function createHeadlessTools(opts: HeadlessToolsOptions): AgentTool<any>[
 		bash: {
 			name: "bash",
 			label: "bash",
-			description:
-				opts.sandbox.mode === "docker"
-					? `Execute a shell command inside an isolated Docker sandbox (network=${opts.sandbox.network}, mounted at /workspace).`
-					: "Execute a bash command inside the workspace directory.",
+			description: "Execute a bash command inside the workspace directory.",
 			parameters: obj({
 				command: str({ description: "Shell command to run" }),
 				timeout_s: opt(int({ description: "Timeout in seconds (default 60)" })),
 			}),
 			execute: async (_id, params: { command: string; timeout_s?: number }, signal) => {
 				const timeoutMs = Math.max(1, params.timeout_s ?? 60) * 1000;
-				const res =
-					opts.sandbox.mode === "docker"
-						? await runCommand(
-								"docker",
-								[
-									"run",
-									"--rm",
-									"--network",
-									opts.sandbox.network,
-									"--cap-drop",
-									"ALL",
-									"--security-opt",
-									"no-new-privileges",
-									"-v",
-									`${root}:/workspace`,
-									"-w",
-									"/workspace",
-									...(opts.sandbox.extra_args ?? []),
-									opts.sandbox.image,
-									"bash",
-									"-c",
-									params.command,
-								],
-								root,
-								timeoutMs,
-								signal,
-							)
-						: await runCommand("bash", ["-c", params.command], root, timeoutMs, signal);
+				const res = await opts.sandbox.exec(params.command, timeoutMs, signal);
 
 				const combined = [
 					res.stdout ? res.stdout.trimEnd() : "",

@@ -44,11 +44,13 @@ agent:
   #    transport: stdio
   #    command: lean-beam-mcp
 
-  # Sandbox d'exécution pour l'outil bash (recommandé : docker + network: none contre la triche Web)
+  # Sandbox microVM pour l'outil bash (zéro Docker, zéro agent dans la VM, zéro fuite dans les traces)
   sandbox:
-    mode: host                           # host | docker
-    image: ubuntu:24.04
-    network: none
+    mode: gondolin                       # gondolin (microVM libkrun/KVM) | host | docker
+    # image: alpine-base:latest          # ou chemin vers une image Gondolin custom (gcc, z3, lean4, solc...)
+    network: none                        # none = coupe 100 % l'accès Internet (anti-triche Web)
+    memory: 1G
+    cpus: 2
 
 recording:
   save_raw_session: true                 # -> <output_dir>/sessions/<task_id>.jsonl

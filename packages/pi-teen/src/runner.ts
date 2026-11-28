@@ -7,6 +7,7 @@ import type { PiTeenConfig, TaskSpec } from "./config.ts";
 import { connectMcpServers } from "./mcp.ts";
 import { buildTeacherModel } from "./model.ts";
 import { recordTaskOutput, type TaskRunOutcome, type VerifierResult } from "./recorder.ts";
+import { createTaskSandbox } from "./sandbox.ts";
 import { formatSkillsSection, loadSkills } from "./skills.ts";
 import { createHeadlessTools } from "./tools.ts";
 
@@ -63,68 +64,80 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 		.filter((s) => s.trim().length > 0)
 		.join("\n\n");
 
+	const sandbox = await createTaskSandbox(cfg.agent.sandbox, cwd);
+	let mcpRuntime: Awaited<ReturnType<typeof connectMcpServers>> | undefined;
 	const builtinTools = createHeadlessTools({
 		cwd,
 		enabledTools: cfg.agent.tools,
-		sandbox: cfg.agent.sandbox,
+		sandbox,
 		confineToCwd: true,
 	});
-
-	const mcpRuntime = await connectMcpServers(cfg.agent.mcp_servers);
-	const allTools = [...builtinTools, ...mcpRuntime.tools];
-	const model = buildTeacherModel(cfg.teacher);
-	const maxTurns = task.max_turns ?? cfg.agent.max_turns;
-	const timeoutMs = (task.timeout_s ?? cfg.agent.timeout_s) * 1000;
 
 	let turns = 0;
 	let timedOut = false;
 	let runError: string | undefined;
 	const events: AgentEvent[] = [];
-
-	const agent = new Agent({
-		initialState: {
-			systemPrompt,
-			model,
-			thinkingLevel: task.thinking ?? cfg.teacher.thinking,
-			tools: allTools,
-		},
-		streamFn: (m, ctx, opts) =>
-			streamSimple(m, ctx, {
-				...opts,
-				temperature: cfg.teacher.temperature,
-				maxTokens: cfg.teacher.max_tokens,
-			}),
-		getApiKey: () => cfg.teacher.api_key,
-		finishTurn: () => {
-			turns++;
-			if (turns >= maxTurns) {
-				return { action: "end" };
-			}
-			return undefined;
-		},
-	});
-
-	agent.subscribe((ev) => {
-		events.push(ev);
-	});
-
-	const timer = setTimeout(() => {
-		timedOut = true;
-		agent.abort();
-	}, timeoutMs);
+	let messages: Awaited<ReturnType<typeof Agent.prototype.prompt>> extends never ? never : Agent["state"]["messages"] = [];
+	let mcpToolsCount = 0;
 
 	try {
-		await agent.prompt(task.prompt);
-		if (agent.state.errorMessage && !timedOut) {
-			runError = agent.state.errorMessage;
+		mcpRuntime = await connectMcpServers(cfg.agent.mcp_servers);
+		mcpToolsCount = mcpRuntime.tools.length;
+		const allTools = [...builtinTools, ...mcpRuntime.tools];
+		const model = buildTeacherModel(cfg.teacher);
+		const maxTurns = task.max_turns ?? cfg.agent.max_turns;
+		const timeoutMs = (task.timeout_s ?? cfg.agent.timeout_s) * 1000;
+
+		const agent = new Agent({
+			initialState: {
+				systemPrompt,
+				model,
+				thinkingLevel: task.thinking ?? cfg.teacher.thinking,
+				tools: allTools,
+			},
+			streamFn: (m, ctx, opts) =>
+				streamSimple(m, ctx, {
+					...opts,
+					temperature: cfg.teacher.temperature,
+					maxTokens: cfg.teacher.max_tokens,
+				}),
+			getApiKey: () => cfg.teacher.api_key,
+			finishTurn: () => {
+				turns++;
+				if (turns >= maxTurns) {
+					return { action: "end" };
+				}
+				return undefined;
+			},
+		});
+
+		agent.subscribe((ev) => {
+			events.push(ev);
+		});
+
+		const timer = setTimeout(() => {
+			timedOut = true;
+			agent.abort();
+		}, timeoutMs);
+
+		try {
+			await agent.prompt(task.prompt);
+			if (agent.state.errorMessage && !timedOut) {
+				runError = agent.state.errorMessage;
+			}
+		} catch (err) {
+			if (!timedOut) {
+				runError = err instanceof Error ? err.message : String(err);
+			}
+		} finally {
+			clearTimeout(timer);
+			messages = agent.state.messages;
 		}
 	} catch (err) {
-		if (!timedOut) {
-			runError = err instanceof Error ? err.message : String(err);
-		}
+		runError = err instanceof Error ? err.message : String(err);
 	} finally {
-		clearTimeout(timer);
-		await mcpRuntime.close();
+		if (mcpRuntime) await mcpRuntime.close();
+		await sandbox.close();
 	}
 
 	const verifierCmd = task.verifier ?? cfg.verifier;
@@ -132,14 +145,14 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 		? await runExternalVerifier(verifierCmd, cwd)
 		: { ran: false, passed: false, exitCode: null, output: "" };
 
-	return recordTaskOutput(cfg, task, agent.state.messages, events, {
+	return recordTaskOutput(cfg, task, messages, events, {
 		turns,
 		durationMs: Date.now() - t0,
 		verifier,
 		timedOut,
 		error: runError,
 		skillsLoaded: skills.map((s) => s.name),
-		mcpToolsCount: mcpRuntime.tools.length,
+		mcpToolsCount,
 	});
 }
 
