@@ -126,6 +126,8 @@ export interface TaskSpec {
 	timeout_s?: number;
 	/** External verifier command executed OUTSIDE the workspace after the agent finishes (exit 0 = pass) */
 	verifier?: string;
+	/** Per-task environment variables merged into stdio MCP servers (never placed inside workspace) */
+	mcp_env?: Record<string, string>;
 	/** Private metadata stored only in manifest/oracle logs (never shown to agent) */
 	meta?: Record<string, unknown>;
 }

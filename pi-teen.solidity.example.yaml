@@ -1,0 +1,96 @@
+# pi-teen — Solidity / EVM Security Audit & Incident Analysis Configuration
+#
+# Offline Snapshot Replay (training / deterministic benchmark):
+#   Each task in tasks.jsonl or <case_id>/task.json sets `mcp_env`:
+#     {
+#       "id": "case_001",
+#       "cwd": "/path/to/workspaces/case_001",
+#       "prompt": "Audit the target Vault contract at 0x7a3f... on ethereum.",
+#       "mcp_env": {
+#         "EVM_SNAPSHOT_PATH": "/path/to/oracles/case_001/chain_snapshot.json",
+#         "EVM_ALLOW_INCIDENT_TX": "0"
+#       },
+#       "verifier": "forge test --match-contract ExploitTest"
+#     }
+#   `oracles/.../chain_snapshot.json` stays OUTSIDE the workspace and is injected only into
+#   the `evm` stdio MCP server process.
+#
+# Live Mode (production on-chain auditing):
+#   Leave `EVM_SNAPSHOT_PATH` unset and export `ETHERSCAN_API_KEY` + `RPC_<CHAIN>`.
+#
+# Usage:
+#   pi-teen --config pi-teen.solidity.example.yaml --tasks ./tasks.jsonl
+#   pi-teen --config pi-teen.solidity.example.yaml --prompt "Inspect 0x... on ethereum"
+
+output_dir: ./out/solidity-traces
+
+teacher:
+  provider: custom-teacher
+  api: openai-completions                # openai-completions | openai-responses | anthropic-messages | google-generative-ai
+  base_url: ${TEACHER_BASE_URL:-http://192.168.7.90:8081/v1}
+  api_key: ${TEACHER_API_KEY}
+  model: ${TEACHER_MODEL:-inkling-2-mini-sq-20-uncensor3d}
+  reasoning: true
+  thinking: high                         # off | minimal | low | medium | high
+  temperature: 0.2
+  max_tokens: 8192
+  context_window: 131072
+
+agent:
+  cwd: ./workspace
+  system_prompt: |
+    You are an expert EVM & Solidity smart-contract security auditor working in an isolated workspace.
+    Use the `evm` MCP tools (`mcp__evm__get_contract_source`, `mcp__evm__get_bytecode`,
+    `mcp__evm__get_storage_at`, `mcp__evm__eth_call`, `mcp__evm__get_recent_txs`, `mcp__evm__get_tx_trace`)
+    to inspect on-chain contracts, proxy slots, bytecode selectors, and transaction traces.
+    Verify every vulnerability hypothesis with concrete evidence and executable PoC tests when applicable.
+  tools: [read, bash, edit, write, grep, find, ls]
+  max_turns: 20
+  timeout_s: 600
+  skill_mode: inline                     # inline | index
+  skills: []
+  #  - ./skills/solidity-audit.md
+
+  mcp_servers:
+    evm:
+      transport: stdio
+      command: node
+      args: ["./mcp-servers/evm-chain-mcp/src/index.ts"]
+      timeout_ms: 60000
+      env:
+        # Offline snapshot replay defaults (overridden per-task via TaskSpec.mcp_env)
+        EVM_SNAPSHOT_PATH: ${EVM_SNAPSHOT_PATH:-}
+        EVM_ALLOW_INCIDENT_TX: ${EVM_ALLOW_INCIDENT_TX:-0}
+        # Live mode credentials (used automatically when EVM_SNAPSHOT_PATH is empty/unset)
+        ETHERSCAN_API_KEY: ${ETHERSCAN_API_KEY:-}
+        RPC_ETHEREUM: ${RPC_ETHEREUM:-}
+        RPC_BSC: ${RPC_BSC:-}
+        RPC_ARBITRUM: ${RPC_ARBITRUM:-}
+        RPC_BASE: ${RPC_BASE:-}
+        RPC_POLYGON: ${RPC_POLYGON:-}
+        RPC_OPTIMISM: ${RPC_OPTIMISM:-}
+        RPC_AVALANCHE: ${RPC_AVALANCHE:-}
+        RPC_LINEA: ${RPC_LINEA:-}
+        RPC_SONIC: ${RPC_SONIC:-}
+
+  # Isolated Linux microVM sandbox for `bash` (forge/solc/cast/slither) with zero internet access
+  sandbox:
+    mode: gondolin                       # gondolin (microVM libkrun/KVM) | host | docker
+    # image: /path/to/gondolin-foundry-image
+    network: none                        # Blocks all outbound internet access (zero web-search leakage)
+    memory: 2G
+    cpus: 2
+
+recording:
+  save_raw_session: true                 # -> <output_dir>/sessions/<task_id>.jsonl
+  save_sft_jsonl: true                   # -> <output_dir>/sft.jsonl
+  only_verified_pass_for_sft: true       # Export to SFT only when external verifier exits 0
+  skill_dropout: 0.8                     # Context distillation: drop skill text in 80% of exported SFT
+  skill_dropout_seed: 42
+  mask_tool_results: true                # train_mask=0 on system/user/toolResult, 1 on assistant
+  max_repeated_tool_calls: 3
+
+batch:
+  # tasks_path: ./tasks.jsonl            # JSONL of TaskSpec (with per-task mcp_env) or dir of */task.json
+  concurrency: 2
+  resume: true

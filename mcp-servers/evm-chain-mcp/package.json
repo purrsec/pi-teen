@@ -1,0 +1,19 @@
+{
+	"name": "evm-chain-mcp",
+	"version": "1.0.0",
+	"private": true,
+	"type": "module",
+	"description": "Dual-mode EVM blockchain MCP server (offline chain_snapshot.json replay & live Etherscan v2 + Archive RPC)",
+	"bin": {
+		"evm-chain-mcp": "./src/index.ts"
+	},
+	"scripts": {
+		"start": "node ./src/index.ts",
+		"typecheck": "../../node_modules/.bin/tsc -p tsconfig.json --noEmit",
+		"build": "../../node_modules/.bin/tsc -p tsconfig.json",
+		"test": "node ./test/e2e.test.ts"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	}
+}

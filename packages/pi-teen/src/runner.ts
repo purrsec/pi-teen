@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
-import type { PiTeenConfig, TaskSpec } from "./config.ts";
+import type { McpServerYamlConfig, PiTeenConfig, TaskSpec } from "./config.ts";
 import { connectMcpServers } from "./mcp.ts";
 import { buildTeacherModel } from "./model.ts";
 import { recordTaskOutput, type TaskRunOutcome, type VerifierResult } from "./recorder.ts";
@@ -49,6 +49,31 @@ function runExternalVerifier(command: string, workspaceDir: string, timeoutMs = 
 	});
 }
 
+function mergeTaskMcpEnv(
+	servers: Record<string, McpServerYamlConfig>,
+	taskEnv?: Record<string, string>,
+): Record<string, McpServerYamlConfig> {
+	if (!taskEnv || Object.keys(taskEnv).length === 0) {
+		return servers;
+	}
+	const merged: Record<string, McpServerYamlConfig> = {};
+	for (const [serverName, serverCfg] of Object.entries(servers)) {
+		const transportKind = serverCfg.transport ?? (serverCfg.url ? "http" : "stdio");
+		if (transportKind === "stdio") {
+			merged[serverName] = {
+				...serverCfg,
+				env: {
+					...(serverCfg.env ?? {}),
+					...taskEnv,
+				},
+			};
+		} else {
+			merged[serverName] = serverCfg;
+		}
+	}
+	return merged;
+}
+
 export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<TaskRunOutcome> {
 	const t0 = Date.now();
 	const cwd = resolve(task.cwd ?? cfg.agent.cwd ?? process.cwd());
@@ -81,7 +106,8 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 	let mcpToolsCount = 0;
 
 	try {
-		mcpRuntime = await connectMcpServers(cfg.agent.mcp_servers);
+		const taskMcpServers = mergeTaskMcpEnv(cfg.agent.mcp_servers, task.mcp_env);
+		mcpRuntime = await connectMcpServers(taskMcpServers);
 		mcpToolsCount = mcpRuntime.tools.length;
 		const allTools = [...builtinTools, ...mcpRuntime.tools];
 		const model = buildTeacherModel(cfg.teacher);
