@@ -12,7 +12,7 @@
 	},
 	"scripts": {
 		"clean": "npm run clean --workspaces --if-present",
-		"build": "cd packages/telemetry && npm run build && cd ../schema && npm run build && cd ../mcp && npm run build && cd ../ai && npm run build:offline && cd ../agent && npm run build && cd ../pi-teen && npm run build",
+		"build": "cd packages/telemetry && npm run build && cd ../schema && npm run build && cd ../mcp && npm run build && cd ../ai && npm run build:offline && cd ../agent && npm run build && cd ../pi-teen && npm run build && cd ../../mcp-servers/evm-chain-mcp && npm run build",
 		"typecheck": "tsc --noEmit",
 		"pi-teen": "node packages/pi-teen/dist/cli.js"
 	},
