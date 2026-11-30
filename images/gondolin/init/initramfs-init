@@ -1,0 +1,182 @@
+#!/bin/sh
+set -eu
+
+CONSOLE="/dev/console"
+if [ ! -c "${CONSOLE}" ]; then
+  if [ -c /dev/ttyAMA0 ]; then
+    CONSOLE="/dev/ttyAMA0"
+  elif [ -c /dev/ttyS0 ]; then
+    CONSOLE="/dev/ttyS0"
+  else
+    CONSOLE=""
+  fi
+fi
+
+# set from /proc/cmdline: `quiet` drops the log, which otherwise goes to the
+# serial console (each byte traps to the VMM; the device listings alone cost
+# ~50 ms per boot on a slow emulated serial console)
+gondolin_quiet=0
+
+log() {
+  if [ "${gondolin_quiet}" = 1 ]; then
+    return 0
+  fi
+  if [ -n "${CONSOLE}" ]; then
+    printf "%s\n" "$*" > "${CONSOLE}" 2>/dev/null || printf "%s\n" "$*"
+  else
+    printf "%s\n" "$*"
+  fi
+}
+
+setup_virtio_ports() {
+  mkdir -p /dev/virtio-ports
+
+  for port_path in /sys/class/virtio-ports/vport*; do
+    if [ ! -e "${port_path}" ]; then
+      continue
+    fi
+
+    port_device="$(basename "${port_path}")"
+    dev_node="/dev/${port_device}"
+
+    if [ ! -c "${dev_node}" ]; then
+      dev_nums="$(cat "${port_path}/dev" 2>/dev/null || true)"
+      major="${dev_nums%%:*}"
+      minor="${dev_nums##*:}"
+      if [ -n "${major}" ] && [ -n "${minor}" ]; then
+        mknod "${dev_node}" c "${major}" "${minor}" 2>/dev/null || true
+        chmod 600 "${dev_node}" 2>/dev/null || true
+      fi
+    fi
+
+    if [ -r "${port_path}/name" ]; then
+      port_name="$(cat "${port_path}/name" 2>/dev/null || true)"
+      port_name="$(printf "%s" "${port_name}" | tr -d '\r\n')"
+      if [ -n "${port_name}" ]; then
+        ln -sf "../${port_device}" "/dev/virtio-ports/${port_name}" 2>/dev/null || true
+      fi
+    fi
+  done
+}
+
+wait_for_virtio_ports() {
+  # every 10 ms, 30 s in total
+  for i in $(seq 1 3000); do
+    setup_virtio_ports
+    if [ -c /dev/virtio-ports/virtio-port ] && [ -c /dev/virtio-ports/virtio-fs ]; then
+      return 0
+    fi
+    sleep 0.01
+  done
+  return 1
+}
+
+mount -t proc proc /proc || log "[initramfs] mount proc failed"
+case " $(cat /proc/cmdline 2>/dev/null || true) " in
+  *" quiet "*) gondolin_quiet=1 ;;
+esac
+mount -t sysfs sysfs /sys || log "[initramfs] mount sysfs failed"
+mount -t devtmpfs devtmpfs /dev || log "[initramfs] mount devtmpfs failed"
+
+mkdir -p /dev/pts /dev/shm /run
+mount -t devpts devpts /dev/pts || log "[initramfs] mount devpts failed"
+mount -t tmpfs tmpfs /run || log "[initramfs] mount tmpfs failed"
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+root_device="/dev/vda"
+root_fstype="ext4"
+gondolin_vsock=0
+# the root disk is a read-only base whose writes go to a tmpfs overlay
+# (gondolin.overlay; the host attaches the disk read-only and nothing is copied)
+gondolin_overlay=0
+
+if [ -r /proc/cmdline ]; then
+  for arg in $(cat /proc/cmdline); do
+    case "${arg}" in
+      root=*)
+        root_device="${arg#root=}"
+        ;;
+      rootfstype=*)
+        root_fstype="${arg#rootfstype=}"
+        ;;
+      gondolin.overlay)
+        gondolin_overlay=1
+        ;;
+      gondolin.vsock)
+        gondolin_vsock=1
+        ;;
+      gondolin.vsock=*)
+        case "$(printf "%s" "${arg#gondolin.vsock=}" | tr "A-Z" "a-z")" in
+          0|off|false|no) gondolin_vsock=0 ;;
+          *) gondolin_vsock=1 ;;
+        esac
+        ;;
+    esac
+  done
+fi
+
+modprobe virtio_blk > /dev/null 2>&1 || true
+modprobe ext4 > /dev/null 2>&1 || true
+modprobe virtio_console > /dev/null 2>&1 || true
+modprobe virtio_rng > /dev/null 2>&1 || true
+modprobe virtio_net > /dev/null 2>&1 || true
+modprobe fuse > /dev/null 2>&1 || true
+
+if [ "${gondolin_vsock}" = 1 ]; then
+  # host channels use vsock; there are no virtio-serial ports to wait for
+  :
+elif ! wait_for_virtio_ports; then
+  log "[initramfs] virtio ports not ready"
+fi
+
+# no network here: the root filesystem's init brings it up (DHCP twice cost
+# ~30 ms per boot)
+
+wait_for_block() {
+  dev="$1"
+  # every 10 ms, 5 s in total
+  for i in $(seq 1 500); do
+    if [ -b "${dev}" ]; then
+      return 0
+    fi
+    sleep 0.01
+  done
+  return 1
+}
+
+if ! wait_for_block "${root_device}"; then
+  log "[initramfs] root device ${root_device} not found"
+  exec sh
+fi
+
+# overlay root: the read-only disk under a tmpfs that takes the writes (and
+# goes with the VM)
+mount_overlay_root() {
+  modprobe overlay > /dev/null 2>&1 || true
+  mkdir -p /lower /overlay
+  mount -t "${root_fstype}" -o ro "${root_device}" /lower || return 1
+  if mount -t tmpfs -o mode=0755 tmpfs /overlay     && mkdir -p /overlay/upper /overlay/work     && mount -t overlay overlay       -o lowerdir=/lower,upperdir=/overlay/upper,workdir=/overlay/work /newroot; then
+    return 0
+  fi
+  umount /overlay > /dev/null 2>&1 || true
+  umount /lower > /dev/null 2>&1 || true
+  return 1
+}
+
+mkdir -p /newroot
+if [ "${gondolin_overlay}" = 1 ] && mount_overlay_root; then
+  :
+else
+  if [ "${gondolin_overlay}" = 1 ]; then
+    log "[initramfs] overlay root failed, mounting ${root_device} directly"
+  fi
+  if ! mount -t "${root_fstype}" "${root_device}" /newroot; then
+    log "[initramfs] failed to mount ${root_device}"
+    exec sh
+  fi
+fi
+
+mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run
+
+exec switch_root /newroot /init
