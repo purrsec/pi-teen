@@ -26,7 +26,7 @@ teacher:
 
 agent:
   cwd: ./workspace
-  tools: [read, bash, edit, write, grep, find, ls]
+  tools: [read, bash, edit, write, grep, find, ls, ask_question_to_human]
   max_turns: 12
   timeout_s: 300
   # Skills injectés au Teacher (et retirés selon recording.skill_dropout à l'export SFT)
@@ -47,9 +47,9 @@ agent:
   # Sandbox microVM pour l'outil bash (zéro Docker, zéro agent dans la VM, zéro fuite dans les traces)
   sandbox:
     mode: gondolin                       # gondolin (microVM libkrun/KVM) | host | docker
-    # image: alpine-base:latest          # ou chemin vers une image Gondolin custom (gcc, z3, lean4, solc...)
+    image: pi-teen-toolkit:v1            # image microVM complète (gcc, objdump, z3, sympy, lean4, solc, forge, rustc, go)
     network: none                        # none = coupe 100 % l'accès Internet (anti-triche Web)
-    memory: 1G
+    memory: 2G
     cpus: 2
 
 recording:
@@ -60,6 +60,8 @@ recording:
   skill_dropout_seed: 42
   mask_tool_results: true                # train_mask=0 sur system/user/toolResult, 1 sur assistant
   max_repeated_tool_calls: 3             # détecte et rejette les boucles d'outils
+  min_tool_calls: 1                      # rejette les traces qui devinent sans aucun appel d'outil
+  reject_asked_human_for_sft: true       # exclut de sft.jsonl toute trace ayant appelé ask_question_to_human
 
 batch:
   # tasks_path: ./tasks.jsonl            # fichier JSONL ou dossier contenant */task.json

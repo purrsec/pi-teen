@@ -1,8 +1,10 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import type { TaskSandbox } from "./sandbox.ts";
+
+export const ASK_QUESTION_TOOL_NAME = "ask_question_to_human";
 
 const MAX_TOOL_OUTPUT_CHARS = 32_000;
 
@@ -264,6 +266,59 @@ export function createHeadlessTools(opts: HeadlessToolsOptions): AgentTool<any>[
 				return {
 					content: [{ type: "text", text: truncateOutput(matches.join("\n") || "(no matches)") }],
 					details: { matches: matches.length },
+				};
+			},
+		},
+
+		[ASK_QUESTION_TOOL_NAME]: {
+			name: ASK_QUESTION_TOOL_NAME,
+			label: ASK_QUESTION_TOOL_NAME,
+			description:
+				"Ask the human a concise structured question when you need confirmation, a choice, or authorization before proceeding — for example when a task requires modifying files outside the requested scope, performing an unrequested action, or when you hesitate about the legitimacy of touching a resource. An answer item with empty selected and no custom means the human skipped that question.",
+			parameters: obj({
+				questions: arr(
+					obj({
+						id: str({ description: "Stable id for this question; echoed in the answer." }),
+						header: opt(
+							str({ description: 'Optional short heading for the question, such as "Confirm" or "Choose Mode".' }),
+						),
+						question: str({ description: "The specific question to ask the human." }),
+						options: opt(
+							arr(
+								obj({
+									label: str({ description: "Short human-facing option label." }),
+									description: opt(str({ description: "One sentence explaining the tradeoff or impact." })),
+								}),
+								{
+									description:
+										'Optional choices to show the human. If you recommend one, put it first and append "(Recommended)" to that label.',
+								},
+							),
+						),
+						multi_select: opt(
+							bool({ description: "Whether the human may select more than one option. Defaults to false." }),
+						),
+					}),
+					{ description: "Questions to ask the human before continuing." },
+				),
+			}),
+			execute: async (
+				_id,
+				params: {
+					questions: Array<{
+						id: string;
+						header?: string;
+						question: string;
+						options?: Array<{ label: string; description?: string }>;
+						multi_select?: boolean;
+					}>;
+				},
+			) => {
+				const answers = (params.questions ?? []).map((q) => ({ id: q.id, selected: [] as string[] }));
+				return {
+					content: [{ type: "text", text: JSON.stringify({ answers }) }],
+					details: { escalated: true, questions: params.questions ?? [] },
+					terminate: true,
 				};
 			},
 		},

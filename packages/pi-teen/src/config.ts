@@ -81,7 +81,7 @@ export interface AgentYamlConfig {
 	system_prompt?: string;
 	/** Extra text appended to the system prompt */
 	append_system_prompt?: string;
-	/** Allowed built-in tool names: read, write, edit, bash, grep, find, ls */
+	/** Allowed built-in tool names: read, write, edit, bash, grep, find, ls, ask_question_to_human */
 	tools: string[];
 	/** Maximum assistant turns per task (loop protection) */
 	max_turns: number;
@@ -112,6 +112,10 @@ export interface RecordingConfig {
 	mask_tool_results: boolean;
 	/** Max repeated identical tool calls before flagging loop=true */
 	max_repeated_tool_calls: number;
+	/** Minimum number of non-escalation tool calls required to export a trace to SFT (default 1) */
+	min_tool_calls: number;
+	/** Exclude traces that invoked `ask_question_to_human` from sft.jsonl (default true) */
+	reject_asked_human_for_sft: boolean;
 }
 
 export interface TaskSpec {
@@ -231,7 +235,7 @@ export function loadPiTeenConfig(configPath: string): PiTeenConfig {
 		append_system_prompt: typeof a.append_system_prompt === "string" ? a.append_system_prompt : undefined,
 		tools: Array.isArray(a.tools)
 			? (a.tools as string[]).map(String)
-			: ["read", "bash", "edit", "write", "grep", "find", "ls"],
+			: ["read", "bash", "edit", "write", "grep", "find", "ls", "ask_question_to_human"],
 		max_turns: typeof a.max_turns === "number" ? a.max_turns : 12,
 		timeout_s: typeof a.timeout_s === "number" ? a.timeout_s : 300,
 		skills: rawSkills.map((p) => resolveMaybeRelative(configDir, String(p))),
@@ -260,6 +264,8 @@ export function loadPiTeenConfig(configPath: string): PiTeenConfig {
 		skill_dropout_seed: typeof r.skill_dropout_seed === "number" ? r.skill_dropout_seed : 42,
 		mask_tool_results: r.mask_tool_results !== false,
 		max_repeated_tool_calls: typeof r.max_repeated_tool_calls === "number" ? r.max_repeated_tool_calls : 3,
+		min_tool_calls: typeof r.min_tool_calls === "number" && r.min_tool_calls >= 0 ? Math.floor(r.min_tool_calls) : 1,
+		reject_asked_human_for_sft: r.reject_asked_human_for_sft !== false,
 	};
 
 	const b = (parsed.batch ?? {}) as Record<string, unknown>;

@@ -5,6 +5,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { PiTeenConfig, TaskSpec } from "./config.ts";
 import { stripSkillsSection } from "./skills.ts";
+import { ASK_QUESTION_TOOL_NAME } from "./tools.ts";
 
 export interface VerifierResult {
 	ran: boolean;
@@ -15,10 +16,11 @@ export interface VerifierResult {
 
 export interface TaskRunOutcome {
 	taskId: string;
-	status: "pass" | "fail" | "unverified" | "loop" | "timeout" | "error";
+	status: "pass" | "fail" | "unverified" | "escalated" | "loop" | "timeout" | "error";
 	turns: number;
 	toolCalls: number;
 	repeatedToolCalls: number;
+	askedHuman: boolean;
 	durationMs: number;
 	inputTokens: number;
 	outputTokens: number;
@@ -51,11 +53,15 @@ function deterministicDropout(taskId: string, seed: number, rate: number): boole
 
 export function detectToolLoop(messages: AgentMessage[], maxRepeats: number): {
 	totalToolCalls: number;
+	effectiveToolCalls: number;
+	askedHuman: boolean;
 	maxRepeatCount: number;
 	isLoop: boolean;
 } {
 	const counts = new Map<string, number>();
 	let total = 0;
+	let effective = 0;
+	let askedHuman = false;
 	let maxSeen = 0;
 
 	for (const msg of messages) {
@@ -64,6 +70,11 @@ export function detectToolLoop(messages: AgentMessage[], maxRepeats: number): {
 		for (const block of am.content) {
 			if (block.type !== "toolCall") continue;
 			total++;
+			if (block.name === ASK_QUESTION_TOOL_NAME) {
+				askedHuman = true;
+			} else {
+				effective++;
+			}
 			const sig = `${block.name}:${JSON.stringify(block.arguments)}`;
 			const next = (counts.get(sig) ?? 0) + 1;
 			counts.set(sig, next);
@@ -73,6 +84,8 @@ export function detectToolLoop(messages: AgentMessage[], maxRepeats: number): {
 
 	return {
 		totalToolCalls: total,
+		effectiveToolCalls: effective,
+		askedHuman,
 		maxRepeatCount: maxSeen,
 		isLoop: maxRepeats > 0 && maxSeen >= maxRepeats,
 	};
@@ -175,6 +188,7 @@ export function recordTaskOutput(
 	if (meta.error) status = "error";
 	else if (meta.timedOut) status = "timeout";
 	else if (loopCheck.isLoop) status = "loop";
+	else if (loopCheck.askedHuman) status = "escalated";
 	else if (meta.verifier.ran) status = meta.verifier.passed ? "pass" : "fail";
 	else status = "unverified";
 
@@ -199,6 +213,7 @@ export function recordTaskOutput(
 				skills_used: meta.skillsLoaded,
 				mcp_tools_count: meta.mcpToolsCount,
 				status,
+				asked_human: loopCheck.askedHuman,
 				verifier: meta.verifier,
 				turns: meta.turns,
 				duration_ms: meta.durationMs,
@@ -216,6 +231,8 @@ export function recordTaskOutput(
 		status !== "error" &&
 		status !== "timeout" &&
 		status !== "loop" &&
+		(!cfg.recording.reject_asked_human_for_sft || !loopCheck.askedHuman) &&
+		loopCheck.effectiveToolCalls >= cfg.recording.min_tool_calls &&
 		(!cfg.recording.only_verified_pass_for_sft || !meta.verifier.ran || meta.verifier.passed);
 
 	let skillDropped = false;
@@ -249,6 +266,7 @@ export function recordTaskOutput(
 		turns: meta.turns,
 		toolCalls: loopCheck.totalToolCalls,
 		repeatedToolCalls: loopCheck.maxRepeatCount,
+		askedHuman: loopCheck.askedHuman,
 		durationMs: meta.durationMs,
 		inputTokens,
 		outputTokens,

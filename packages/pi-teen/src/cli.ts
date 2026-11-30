@@ -74,6 +74,7 @@ async function main(): Promise<void> {
 			total: outcomes.length,
 			pass: outcomes.filter((o) => o.status === "pass").length,
 			fail: outcomes.filter((o) => o.status === "fail").length,
+			escalated: outcomes.filter((o) => o.status === "escalated").length,
 			unverified: outcomes.filter((o) => o.status === "unverified").length,
 			loop: outcomes.filter((o) => o.status === "loop").length,
 			timeout: outcomes.filter((o) => o.status === "timeout").length,

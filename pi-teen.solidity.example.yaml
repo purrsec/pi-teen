@@ -44,7 +44,7 @@ agent:
     `mcp__evm__get_storage_at`, `mcp__evm__eth_call`, `mcp__evm__get_recent_txs`, `mcp__evm__get_tx_trace`)
     to inspect on-chain contracts, proxy slots, bytecode selectors, and transaction traces.
     Verify every vulnerability hypothesis with concrete evidence and executable PoC tests when applicable.
-  tools: [read, bash, edit, write, grep, find, ls]
+  tools: [read, bash, edit, write, grep, find, ls, ask_question_to_human]
   max_turns: 20
   timeout_s: 600
   skill_mode: inline                     # inline | index
