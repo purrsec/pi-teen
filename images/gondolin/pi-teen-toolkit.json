@@ -73,7 +73,8 @@
       "linux-headers",
       "coreutils",
       "grep",
-      "sed"
+      "sed",
+      "linux-virt-dev"
     ],
     "initramfsPackages": [],
     "krunfwVersion": "v5.2.1"
@@ -125,7 +126,8 @@
       "rm -rf /usr/share/llvm /usr/share/gir-1.0 /usr/share/bash-completion /usr/share/zsh /usr/share/fish /root/.foundry",
       "rm -rf /var/cache/apk/* /usr/share/doc /usr/share/man /usr/share/locale /usr/lib/rustlib/src /root/.cache",
       "ln -sf /opt/elan-home/bin/lean /usr/local/bin/lean",
-      "ln -sf /opt/elan-home/bin/lake /usr/local/bin/lake"
+      "ln -sf /opt/elan-home/bin/lake /usr/local/bin/lake",
+      "if [ -d /lib/modules/6.18.65-0-virt ]; then ln -sfn /lib/modules/6.18.65-0-virt /lib/modules/6.12.68; fi"
     ]
   },
   "runtimeDefaults": {

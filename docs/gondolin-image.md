@@ -114,6 +114,14 @@ empirically). Docs, man pages, locales, the Go/Rust source trees and
 | curl | 8.23.0 (present, network blocked at runtime by `network: none`) |
 | tar / gzip / xz | 1.35 / 1.14 / 5.8.4 |
 | openssl | 3.5.9 |
+| linux-virt-dev (kernel headers) | 6.18.65-0 (apk kernel version) |
+
+Kernel-module sources cannot be compiled with a bare `gcc` invocation (kernel
+headers are not on the default include path). They build with
+`make -C /lib/modules/$(uname -r)/build M=<dir> modules`; the image ships
+`linux-virt-dev` and a `/lib/modules/6.12.68 -> 6.18.65-0-virt` symlink so the
+`uname -r` path resolves inside the krun guest (the krun kernel is 6.12.68
+while the apk kernel is 6.18.65; vermagic differs, compile-only targets work).
 
 Notes on package choices:
 
