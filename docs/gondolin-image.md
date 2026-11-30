@@ -176,9 +176,9 @@ for the network.
 
 Writable paths: `/tmp`, `/root`, `/var/cache`, `/var/log`, `/var/tmp` (tmpfs, each
 sized from guest memory, `/tmp` is roughly half of it), plus the task workspace
-mounted at `/tmp/workspace` and sandboxfs at `/data`. With `memory: "1G"` the
-tmpfs limit is ~494 MB; use `memory: "2G"` or more for `go build`/`cargo`/`lake`
-workloads that cache into `/tmp`.
+mounted at `/tmp/workspace` and sandboxfs at `/data`. With `memory: "2G"` (the
+`pi-teen` default) the tmpfs limit is ~988 MB, enough for `go build`/`cargo`/`lake`
+caches.
 
 ## Verification
 
@@ -215,6 +215,54 @@ Full run: **42 pass / 0 fail**. `readonly-check` confirms `touch /etc/x` fails
 Timings are wall-clock for one `vm.exec` after boot (first invocation in a fresh
 VM, page cache warm). The first `go build` is dominated by compiling the
 toolchain-independent runtime cache; later builds in the same VM are fast.
+
+## VFS mounts (task workspace)
+
+`pi-teen` mounts the task workspace at `/tmp/workspace` (see
+`packages/pi-teen/src/sandbox.ts`). That works because `/tmp` is a writable
+tmpfs: gondolin's `waitForBindMount` runs `mkdir -p /tmp/workspace` and
+`mount --bind /data/tmp/workspace /tmp/workspace`, where `/data` is the
+sandboxfs FUSE tree served by the host provider.
+
+Rules that make a mount work:
+
+- The **host directory must exist**. A mount whose provider points at a missing
+  host path makes every sandboxfs `lookup` return `ENOENT`, the bind loop spins
+  for 30 s and `VM.create` fails with `vfs mount /tmp/workspace not ready`.
+- The **guest mount point must live under a writable tmpfs** (`/tmp`,
+  `/var/tmp`, …) or the directory must already exist in the read-only rootfs
+  (`/data`, `/etc/gondolin`). Creating mount points directly on the read-only
+  rootfs fails with `vfs_error: cannot create the mount point …`.
+- With mounts registered, `ls /data` shows the synthesized top-level
+  directories (e.g. `etc tmp`); with no mounts registered the FUSE tree only
+  contains the internal gondolin mounts.
+
+Guest memory matters: with `memory: "1G"`, Lean 4.36 aborts with
+`failed to create thread: Resource temporarily unavailable` (thread-stack mmap
+fails in the small guest). `packages/pi-teen/src/sandbox.ts` therefore defaults
+to `memory: "2G"`, which runs the whole toolchain including Lean.
+
+## Acceptance test
+
+Run via `createTaskSandbox` (`packages/pi-teen/dist/sandbox.js`) on a real
+workspace (`datasets/runs/real_cve_multilang_v1/workspaces/case_004630625a`,
+contains `src/` and `refs/`), `network: none`:
+
+| Check | Result |
+| --- | --- |
+| boot (`createTaskSandbox`) | 15 ms |
+| first exec / warm exec | 415 ms / 2 ms |
+| `ls` shows `src/` + `refs/` | PASS |
+| guest write `__accept.txt` visible on host, then removed | PASS |
+| `python3 -m py_compile src/jinja.py` | PASS |
+| `gcc -O2 -Wall` on a workspace C file | PASS |
+| `python3 -c "import z3,sympy"` | PASS (4.15.4 / 1.14.0) |
+| `rustc --crate-type lib` | PASS |
+| `go build ./...` | PASS |
+| `lean /tmp/t.lean` | PASS (needs `memory: "2G"`) |
+| `solc --bin-runtime` | PASS |
+| `forge test --offline` | PASS (1 test passed) |
+| outbound HTTP blocked | PASS (`Could not resolve host`) |
 
 ## Reproducing on another host
 

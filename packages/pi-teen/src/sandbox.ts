@@ -90,7 +90,7 @@ export async function createTaskSandbox(cfg: SandboxConfig, workspaceCwd: string
 				...(cfg.image ? { imagePath: cfg.image } : {}),
 			},
 			rootfs: { mode: "readonly" },
-			memory: cfg.memory ?? "1G",
+			memory: cfg.memory ?? "2G",
 			cpus: cfg.cpus ?? 2,
 			httpHooks,
 			allowWebSockets: !blockNetwork,

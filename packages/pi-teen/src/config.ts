@@ -66,7 +66,7 @@ export interface SandboxConfig {
 	network: string;
 	/** Optional allowlisted hosts when mode === "gondolin" and network !== "none" */
 	allowed_hosts?: string[];
-	/** MicroVM memory size for gondolin (default: "1G") */
+	/** MicroVM memory size for gondolin (default: "2G") */
 	memory?: string;
 	/** MicroVM vCPU count for gondolin (default: 2) */
 	cpus?: number;
