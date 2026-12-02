@@ -159,16 +159,40 @@ export interface PiTeenConfig {
 	verifier?: string;
 }
 
-const ENV_VAR_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}/g;
+/** Plain `${VAR}` reference, no default. */
+const ENV_PLAIN_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+/** `${VAR:-default}` where the default cannot itself contain braces (resolve inner refs first). */
+const ENV_DEFAULT_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*):-([^${}]*)\}/g;
+/** `${VAR:-default}` left with unresolved braces inside the default (last-resort tolerant match). */
+const ENV_DEFAULT_LOOSE_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*):-([^{}]*)\}/g;
+
+/**
+ * Resolve `${VAR}` and `${VAR:-fallback}`. Nested defaults such as
+ * `${TEACHER_API_KEY:-${STRATA_API_KEY}}` work too: inner references are
+ * substituted first (iteratively), then the enclosing default is evaluated.
+ */
+function interpolateString(input: string): string {
+	let out = input;
+	for (let pass = 0; pass < 8; pass++) {
+		const before = out;
+		out = out.replace(ENV_PLAIN_RE, (_m, varName: string) => process.env[varName] ?? "");
+		out = out.replace(ENV_DEFAULT_RE, (_m, varName: string, fallback: string) => {
+			const v = process.env[varName];
+			return v !== undefined && v !== "" ? v : fallback;
+		});
+		out = out.replace(ENV_DEFAULT_LOOSE_RE, (_m, varName: string, fallback: string) => {
+			const v = process.env[varName];
+			const clean = fallback.replace(/^\$\{?/, "").replace(/\}?$/, "");
+			return v !== undefined && v !== "" ? v : clean;
+		});
+		if (out === before) break;
+	}
+	return out;
+}
 
 function interpolateEnv(value: unknown): unknown {
 	if (typeof value === "string") {
-		return value.replace(ENV_VAR_RE, (_m, varName: string, fallback?: string) => {
-			const v = process.env[varName];
-			if (v !== undefined && v !== "") return v;
-			if (fallback !== undefined) return fallback;
-			return "";
-		});
+		return interpolateString(value);
 	}
 	if (Array.isArray(value)) {
 		return value.map((item) => interpolateEnv(item));
