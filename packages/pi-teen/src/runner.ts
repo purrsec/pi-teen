@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSyn
 import { basename, dirname, join, resolve } from "node:path";
 import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
-import type { McpServerYamlConfig, PiTeenConfig, TaskSpec } from "./config.ts";
+import { type McpServerYamlConfig, type PiTeenConfig, resolveTaskTeacher, type TaskSpec } from "./config.ts";
 import { connectMcpServers } from "./mcp.ts";
 import { buildTeacherModel } from "./model.ts";
 import { recordTaskOutput, type TaskRunOutcome, type VerifierResult } from "./recorder.ts";
@@ -88,6 +88,7 @@ function copySkillDir(src: string, dst: string): void {
 
 export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<TaskRunOutcome> {
 	const t0 = Date.now();
+	const { profile: teacherProfile, teacher } = resolveTaskTeacher(cfg, task);
 	const cwd = resolve(task.cwd ?? cfg.agent.cwd ?? process.cwd());
 	const skillPaths = [...cfg.agent.skills, ...(task.skills ?? [])];
 	const skills = loadSkills(skillPaths);
@@ -136,7 +137,7 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 		mcpRuntime = await connectMcpServers(taskMcpServers);
 		mcpToolsCount = mcpRuntime.tools.length;
 		const allTools = [...builtinTools, ...mcpRuntime.tools];
-		const model = buildTeacherModel(cfg.teacher);
+		const model = buildTeacherModel(teacher);
 		const maxTurns = task.max_turns ?? cfg.agent.max_turns;
 		const timeoutMs = (task.timeout_s ?? cfg.agent.timeout_s) * 1000;
 
@@ -144,16 +145,16 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 			initialState: {
 				systemPrompt,
 				model,
-				thinkingLevel: task.thinking ?? cfg.teacher.thinking,
+				thinkingLevel: task.thinking ?? teacher.thinking,
 				tools: allTools,
 			},
 			streamFn: (m, ctx, opts) =>
 				streamSimple(m, ctx, {
 					...opts,
-					temperature: cfg.teacher.temperature,
-					maxTokens: cfg.teacher.max_tokens,
+					temperature: teacher.temperature,
+					maxTokens: teacher.max_tokens,
 				}),
-			getApiKey: () => cfg.teacher.api_key,
+			getApiKey: () => teacher.api_key,
 			finishTurn: () => {
 				turns++;
 				if (turns >= maxTurns) {
@@ -205,6 +206,8 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 		error: runError,
 		skillsLoaded: skills.map((s) => s.name),
 		mcpToolsCount,
+		teacherProfile,
+		teacher,
 	});
 }
 
@@ -265,11 +268,12 @@ export async function runBatch(cfg: PiTeenConfig, tasks: TaskSpec[]): Promise<Ta
 			const idx = nextIdx++;
 			if (idx >= pending.length) return;
 			const task = pending[idx];
-			console.error(`[pi-teen] [${idx + 1}/${pending.length}] START ${task.id}`);
+			const routed = resolveTaskTeacher(cfg, task);
+			console.error(`[pi-teen] [${idx + 1}/${pending.length}] START ${task.id} (teacher=${routed.profile}:${routed.teacher.model})`);
 			const out = await runSingleTask(cfg, task);
 			outcomes.push(out);
 			console.error(
-				`[pi-teen] [${idx + 1}/${pending.length}] DONE  ${task.id} status=${out.status} turns=${out.turns} tools=${out.toolCalls} sft=${out.exportedToSft} (${(out.durationMs / 1000).toFixed(1)}s)`,
+				`[pi-teen] [${idx + 1}/${pending.length}] DONE  ${task.id} teacher=${out.teacherProfile ?? routed.profile} status=${out.status} turns=${out.turns} tools=${out.toolCalls} sft=${out.exportedToSft} (${(out.durationMs / 1000).toFixed(1)}s)`,
 			);
 		}
 	};

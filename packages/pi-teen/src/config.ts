@@ -125,6 +125,8 @@ export interface TaskSpec {
 	skills?: string[];
 	domain?: string;
 	mode?: string;
+	/** Optional named teacher profile from config `teachers.<name>` (e.g. "blue" or "red") */
+	teacher?: string;
 	thinking?: ThinkingLevel;
 	max_turns?: number;
 	timeout_s?: number;
@@ -148,6 +150,8 @@ export interface BatchConfig {
 export interface PiTeenConfig {
 	output_dir: string;
 	teacher: TeacherConfig;
+	/** Optional named teacher endpoints (e.g. `{ blue: ..., red: ... }`) selected per task via `TaskSpec.teacher` */
+	teachers?: Record<string, TeacherConfig>;
 	agent: AgentYamlConfig;
 	recording: RecordingConfig;
 	batch: BatchConfig;
@@ -157,6 +161,29 @@ export interface PiTeenConfig {
 	task_id?: string;
 	/** Optional external verifier command for single-run mode */
 	verifier?: string;
+}
+
+/**
+ * Resolve the effective Teacher endpoint for a task.
+ * If `task.teacher` is set, it MUST exist in `cfg.teachers` (never silently falls back to default,
+ * so a red-team task can never accidentally leak to a blue-team endpoint).
+ */
+export function resolveTaskTeacher(
+	cfg: PiTeenConfig,
+	task: Pick<TaskSpec, "id" | "teacher">,
+): { profile: string; teacher: TeacherConfig } {
+	const requested = task.teacher?.trim();
+	if (!requested) {
+		return { profile: "default", teacher: cfg.teacher };
+	}
+	const found = cfg.teachers?.[requested];
+	if (!found) {
+		const avail = cfg.teachers ? Object.keys(cfg.teachers).join(", ") : "(none)";
+		throw new Error(
+			`Task "${task.id}" requests teacher profile "${requested}", but cfg.teachers only defines: ${avail}`,
+		);
+	}
+	return { profile: requested, teacher: found };
 }
 
 /** Plain `${VAR}` reference, no default. */
@@ -211,6 +238,56 @@ function resolveMaybeRelative(baseDir: string, p: string): string {
 	return isAbsolute(p) ? p : resolve(baseDir, p);
 }
 
+function parseTeacherConfig(
+	raw: Record<string, unknown>,
+	label: string,
+	absConfigPath: string,
+	defaults?: TeacherConfig,
+): TeacherConfig {
+	const modelRaw = typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : defaults?.model;
+	if (!modelRaw) {
+		throw new Error(`Missing required field "${label}.model" in ${absConfigPath}`);
+	}
+	const baseUrlRaw = typeof raw.base_url === "string" && raw.base_url.trim() ? raw.base_url.trim() : defaults?.base_url;
+	if (!baseUrlRaw) {
+		throw new Error(`Missing required field "${label}.base_url" in ${absConfigPath}`);
+	}
+	const apiKey =
+		typeof raw.api_key === "string"
+			? raw.api_key.length > 0
+				? raw.api_key
+				: undefined
+			: defaults?.api_key;
+	return {
+		provider:
+			typeof raw.provider === "string" && raw.provider.trim()
+				? raw.provider.trim()
+				: (defaults?.provider ?? "custom"),
+		api: (
+			typeof raw.api === "string" && raw.api.trim()
+				? raw.api.trim()
+				: (defaults?.api ?? "openai-completions")
+		) as Api,
+		base_url: baseUrlRaw,
+		api_key: apiKey,
+		model: modelRaw,
+		name: typeof raw.name === "string" ? raw.name : defaults?.name,
+		reasoning: typeof raw.reasoning === "boolean" ? raw.reasoning : (defaults?.reasoning ?? true),
+		thinking: (typeof raw.thinking === "string" ? raw.thinking : (defaults?.thinking ?? "high")) as ThinkingLevel,
+		temperature: typeof raw.temperature === "number" ? raw.temperature : (defaults?.temperature ?? 0.2),
+		max_tokens: typeof raw.max_tokens === "number" ? raw.max_tokens : (defaults?.max_tokens ?? 8192),
+		context_window: typeof raw.context_window === "number" ? raw.context_window : (defaults?.context_window ?? 131072),
+		headers:
+			raw.headers && typeof raw.headers === "object"
+				? (raw.headers as Record<string, string>)
+				: defaults?.headers,
+		compat:
+			raw.compat && typeof raw.compat === "object"
+				? (raw.compat as OpenAICompletionsCompat)
+				: defaults?.compat,
+	};
+}
+
 export function loadPiTeenConfig(configPath: string): PiTeenConfig {
 	const absConfigPath = resolve(configPath);
 	const configDir = dirname(absConfigPath);
@@ -226,28 +303,22 @@ export function loadPiTeenConfig(configPath: string): PiTeenConfig {
 	}
 
 	const t = (parsed.teacher ?? {}) as Record<string, unknown>;
-	if (typeof t.model !== "string" || !t.model.trim()) {
-		throw new Error(`Missing required field "teacher.model" in ${absConfigPath}`);
-	}
-	if (typeof t.base_url !== "string" || !t.base_url.trim()) {
-		throw new Error(`Missing required field "teacher.base_url" in ${absConfigPath}`);
-	}
+	const teacher = parseTeacherConfig(t, "teacher", absConfigPath);
 
-	const teacher: TeacherConfig = {
-		provider: typeof t.provider === "string" && t.provider.trim() ? t.provider.trim() : "custom",
-		api: (typeof t.api === "string" && t.api.trim() ? t.api.trim() : "openai-completions") as Api,
-		base_url: t.base_url.trim(),
-		api_key: typeof t.api_key === "string" && t.api_key.length > 0 ? t.api_key : undefined,
-		model: t.model.trim(),
-		name: typeof t.name === "string" ? t.name : undefined,
-		reasoning: typeof t.reasoning === "boolean" ? t.reasoning : true,
-		thinking: (typeof t.thinking === "string" ? t.thinking : "high") as ThinkingLevel,
-		temperature: typeof t.temperature === "number" ? t.temperature : 0.2,
-		max_tokens: typeof t.max_tokens === "number" ? t.max_tokens : 8192,
-		context_window: typeof t.context_window === "number" ? t.context_window : 131072,
-		headers: t.headers && typeof t.headers === "object" ? (t.headers as Record<string, string>) : undefined,
-		compat: t.compat && typeof t.compat === "object" ? (t.compat as OpenAICompletionsCompat) : undefined,
-	};
+	let teachers: Record<string, TeacherConfig> | undefined;
+	if (parsed.teachers && typeof parsed.teachers === "object" && !Array.isArray(parsed.teachers)) {
+		teachers = {};
+		for (const [profileName, rawProfile] of Object.entries(parsed.teachers as Record<string, unknown>)) {
+			if (!rawProfile || typeof rawProfile !== "object") continue;
+			teachers[profileName] = parseTeacherConfig(
+				rawProfile as Record<string, unknown>,
+				`teachers.${profileName}`,
+				absConfigPath,
+				teacher,
+			);
+		}
+		if (Object.keys(teachers).length === 0) teachers = undefined;
+	}
 
 	const a = (parsed.agent ?? {}) as Record<string, unknown>;
 	const s = (a.sandbox ?? {}) as Record<string, unknown>;
@@ -305,6 +376,7 @@ export function loadPiTeenConfig(configPath: string): PiTeenConfig {
 	return {
 		output_dir: resolveMaybeRelative(configDir, outputDirRaw.trim()),
 		teacher,
+		teachers,
 		agent,
 		recording,
 		batch,

@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
-import type { PiTeenConfig, TaskSpec } from "./config.ts";
+import type { PiTeenConfig, TaskSpec, TeacherConfig } from "./config.ts";
 import { stripSkillsSection } from "./skills.ts";
 import { ASK_QUESTION_TOOL_NAME } from "./tools.ts";
 
@@ -16,6 +16,8 @@ export interface VerifierResult {
 
 export interface TaskRunOutcome {
 	taskId: string;
+	teacherProfile?: string;
+	teacherModel?: string;
 	status: "pass" | "fail" | "unverified" | "escalated" | "loop" | "timeout" | "error";
 	turns: number;
 	toolCalls: number;
@@ -165,8 +167,12 @@ export function recordTaskOutput(
 		error?: string;
 		skillsLoaded: string[];
 		mcpToolsCount: number;
+		teacherProfile?: string;
+		teacher?: TeacherConfig;
 	},
 ): TaskRunOutcome {
+	const effectiveTeacher = meta.teacher ?? cfg.teacher;
+	const effectiveProfile = meta.teacherProfile ?? "default";
 	mkdirSync(cfg.output_dir, { recursive: true });
 	const sessionsDir = join(cfg.output_dir, "sessions");
 	mkdirSync(sessionsDir, { recursive: true });
@@ -204,11 +210,12 @@ export function recordTaskOutput(
 				domain: task.domain ?? null,
 				mode: task.mode ?? null,
 				teacher: {
-					provider: cfg.teacher.provider,
-					api: cfg.teacher.api,
-					model: cfg.teacher.model,
-					base_url: cfg.teacher.base_url,
-					thinking: task.thinking ?? cfg.teacher.thinking,
+					profile: effectiveProfile,
+					provider: effectiveTeacher.provider,
+					api: effectiveTeacher.api,
+					model: effectiveTeacher.model,
+					base_url: effectiveTeacher.base_url,
+					thinking: task.thinking ?? effectiveTeacher.thinking,
 				},
 				skills_used: meta.skillsLoaded,
 				mcp_tools_count: meta.mcpToolsCount,
@@ -248,8 +255,9 @@ export function recordTaskOutput(
 			id: task.id,
 			domain: task.domain ?? null,
 			mode: task.mode ?? null,
-			teacher_model: cfg.teacher.model,
-			thinking_level: task.thinking ?? cfg.teacher.thinking,
+			teacher_profile: effectiveProfile,
+			teacher_model: effectiveTeacher.model,
+			thinking_level: task.thinking ?? effectiveTeacher.thinking,
 			skills_applied_at_teacher: meta.skillsLoaded,
 			skill_dropped: skillDropped,
 			verifier_status: status,
@@ -262,6 +270,8 @@ export function recordTaskOutput(
 
 	const outcome: TaskRunOutcome = {
 		taskId: task.id,
+		teacherProfile: effectiveProfile,
+		teacherModel: effectiveTeacher.model,
 		status,
 		turns: meta.turns,
 		toolCalls: loopCheck.totalToolCalls,
