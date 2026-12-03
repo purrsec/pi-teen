@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
@@ -76,6 +76,16 @@ function mergeTaskMcpEnv(
 	return merged;
 }
 
+function copySkillDir(src: string, dst: string): void {
+	mkdirSync(dst, { recursive: true });
+	for (const entry of readdirSync(src, { withFileTypes: true })) {
+		const s = join(src, entry.name);
+		const d = join(dst, entry.name);
+		if (entry.isDirectory()) copySkillDir(s, d);
+		else copyFileSync(s, d);
+	}
+}
+
 export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<TaskRunOutcome> {
 	const t0 = Date.now();
 	const cwd = resolve(task.cwd ?? cfg.agent.cwd ?? process.cwd());
@@ -91,20 +101,21 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 		.filter((s) => s.trim().length > 0)
 		.join("\n\n");
 
-	// Expose the directories holding the loaded skills (and their references/) read-only
-	// inside the microVM at /skills/<dirname> so skills pointing to reference files work.
-	const readOnlyMounts = new Map<string, string>();
+	// Copy loaded skills (and their references/) into the workspace so skills pointing
+	// to reference files work with the cwd-confined `read` tool.
+	// Copy is refreshed from the original artifacts at each run; agent edits land in the
+	// workspace copy and never persist into the dataset artifacts.
+	const copiedSkillDirs = new Set<string>();
 	for (const skill of skills) {
 		const dir = dirname(skill.filePath);
-		// sous /tmp (tmpfs inscriptible de la VM) : un bind sur /skills échouerait (rootfs readonly, /skills absent)
-		readOnlyMounts.set(basename(dir) === "skills" ? "/tmp/skills" : `/tmp/skills/${basename(dir)}`, dir);
+		if (copiedSkillDirs.has(dir)) continue;
+		copiedSkillDirs.add(dir);
+		const target = join(cwd, "skills");
+		if (existsSync(join(target, "solidity-audit-iterative.md")) && basename(dir) === "skills") continue;
+		copySkillDir(dir, target);
 	}
 
-	const sandbox = await createTaskSandbox(
-		cfg.agent.sandbox,
-		cwd,
-		Array.from(readOnlyMounts.entries(), ([guest, host]) => ({ guest, host })),
-	);
+	const sandbox = await createTaskSandbox(cfg.agent.sandbox, cwd);
 	let mcpRuntime: Awaited<ReturnType<typeof connectMcpServers>> | undefined;
 	const builtinTools = createHeadlessTools({
 		cwd,
