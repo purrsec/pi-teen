@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
+import { type AssistantMessageEvent, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { type McpServerYamlConfig, type PiTeenConfig, resolveTaskTeacher, type TaskSpec } from "./config.ts";
 import { connectMcpServers } from "./mcp.ts";
@@ -86,6 +87,132 @@ function copySkillDir(src: string, dst: string): void {
 	}
 }
 
+const RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 24_000, 45_000];
+const RETRYABLE_ERROR_RE =
+	/\b(429|502|503|504)\b|overloaded|rate[_\s-]?limit|too many requests|max_wait_ms|temporarily unavailable|bad gateway|gateway timeout|econnreset|etimedout|fetch failed|socket hang up|network error/i;
+
+function isRetryableStreamError(msg: string | undefined): boolean {
+	return Boolean(msg && RETRYABLE_ERROR_RE.test(msg));
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+	return new Promise((resolvePromise, rejectPromise) => {
+		if (signal?.aborted) {
+			rejectPromise(new Error("aborted"));
+			return;
+		}
+		const onAbort = () => {
+			clearTimeout(timer);
+			rejectPromise(new Error("aborted"));
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolvePromise();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+/**
+ * Wrap `streamSimple` with exponential backoff retry on transient HTTP/router errors
+ * (429 / 502 / 503 / 504 / Overloaded / network resets) occurring before streaming starts.
+ */
+function streamSimpleWithRetry(
+	model: Parameters<typeof streamSimple>[0],
+	context: Parameters<typeof streamSimple>[1],
+	options: Parameters<typeof streamSimple>[2],
+	taskLabel: string,
+) {
+	const outer = createAssistantMessageEventStream();
+
+	void (async () => {
+		const maxAttempts = RETRY_DELAYS_MS.length + 1;
+		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+			const inner = streamSimple(model, context, options);
+			const buffered: AssistantMessageEvent[] = [];
+			let flushed = false;
+			let retryError: string | undefined;
+
+			try {
+				for await (const ev of inner) {
+					if (!flushed) {
+						if (ev.type === "error") {
+							const errMsg = ev.error?.errorMessage ?? ev.reason ?? "stream error";
+							if (attempt < maxAttempts && !options?.signal?.aborted && isRetryableStreamError(errMsg)) {
+								retryError = errMsg;
+								break;
+							}
+							for (const b of buffered) outer.push(b);
+							outer.push(ev);
+							outer.end();
+							return;
+						}
+						buffered.push(ev);
+						// Flush once real model output begins or turn completes
+						if (
+							ev.type === "text_delta" ||
+							ev.type === "thinking_delta" ||
+							ev.type === "toolcall_start" ||
+							ev.type === "toolcall_delta" ||
+							ev.type === "done"
+						) {
+							flushed = true;
+							for (const b of buffered) outer.push(b);
+							buffered.length = 0;
+							if (ev.type === "done") {
+								outer.end();
+								return;
+							}
+						}
+					} else {
+						outer.push(ev);
+						if (ev.type === "done" || ev.type === "error") {
+							outer.end();
+							return;
+						}
+					}
+				}
+			} catch (err) {
+				const errMsg = err instanceof Error ? err.message : String(err);
+				if (!flushed && attempt < maxAttempts && !options?.signal?.aborted && isRetryableStreamError(errMsg)) {
+					retryError = errMsg;
+				} else {
+					const fallback = await inner.result().catch(() => undefined);
+					if (fallback) {
+						outer.push({ type: "error", reason: "error", error: fallback });
+					}
+					outer.end();
+					return;
+				}
+			}
+
+			if (retryError !== undefined) {
+				const baseDelay = RETRY_DELAYS_MS[attempt - 1];
+				const jitter = Math.floor(Math.random() * Math.min(1_500, baseDelay * 0.15));
+				const waitMs = baseDelay + jitter;
+				console.error(
+					`[pi-teen] ${taskLabel} retry ${attempt}/${RETRY_DELAYS_MS.length} in ${(waitMs / 1000).toFixed(1)}s (${retryError.slice(0, 120)})`,
+				);
+				try {
+					await sleepAbortable(waitMs, options?.signal);
+				} catch {
+					outer.end();
+					return;
+				}
+				continue;
+			}
+
+			// Stream finished cleanly without explicit done/error
+			for (const b of buffered) outer.push(b);
+			outer.end();
+			return;
+		}
+		outer.end();
+	})();
+
+	return outer;
+}
+
 export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<TaskRunOutcome> {
 	const t0 = Date.now();
 	const { profile: teacherProfile, teacher } = resolveTaskTeacher(cfg, task);
@@ -149,11 +276,16 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 				tools: allTools,
 			},
 			streamFn: (m, ctx, opts) =>
-				streamSimple(m, ctx, {
-					...opts,
-					temperature: teacher.temperature,
-					maxTokens: teacher.max_tokens,
-				}),
+				streamSimpleWithRetry(
+					m,
+					ctx,
+					{
+						...opts,
+						temperature: teacher.temperature,
+						maxTokens: teacher.max_tokens,
+					},
+					`${task.id}[${teacherProfile}]`,
+				),
 			getApiKey: () => teacher.api_key,
 			finishTurn: () => {
 				turns++;
@@ -238,18 +370,26 @@ export function loadTasksFromPath(tasksPath: string): TaskSpec[] {
 function loadCompletedTaskIds(outputDir: string): Set<string> {
 	const manifest = join(outputDir, "manifest.jsonl");
 	if (!existsSync(manifest)) return new Set();
-	const ids = new Set<string>();
+	// Track the LATEST status per taskId; tasks that ended in status="error" are NOT considered
+	// completed so `resume: true` automatically retries transient API/network failures.
+	const lastStatus = new Map<string, string>();
 	for (const line of readFileSync(manifest, "utf-8").split("\n")) {
 		const t = line.trim();
 		if (!t) continue;
 		try {
-			const row = JSON.parse(t) as { taskId?: string };
-			if (row.taskId) ids.add(row.taskId);
+			const row = JSON.parse(t) as { taskId?: string; status?: string };
+			if (row.taskId) lastStatus.set(row.taskId, row.status ?? "unknown");
 		} catch {
 			// ignore partial line
 		}
 	}
-	return ids;
+	const done = new Set<string>();
+	for (const [taskId, status] of lastStatus.entries()) {
+		if (status !== "error") {
+			done.add(taskId);
+		}
+	}
+	return done;
 }
 
 export async function runBatch(cfg: PiTeenConfig, tasks: TaskSpec[]): Promise<TaskRunOutcome[]> {
