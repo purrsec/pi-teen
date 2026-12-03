@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import type { McpServerYamlConfig, PiTeenConfig, TaskSpec } from "./config.ts";
@@ -91,7 +91,19 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 		.filter((s) => s.trim().length > 0)
 		.join("\n\n");
 
-	const sandbox = await createTaskSandbox(cfg.agent.sandbox, cwd);
+	// Expose the directories holding the loaded skills (and their references/) read-only
+	// inside the microVM at /skills/<dirname> so skills pointing to reference files work.
+	const readOnlyMounts = new Map<string, string>();
+	for (const skill of skills) {
+		const dir = dirname(skill.filePath);
+		readOnlyMounts.set(basename(dir) === "skills" ? "/skills" : `/skills/${basename(dir)}`, dir);
+	}
+
+	const sandbox = await createTaskSandbox(
+		cfg.agent.sandbox,
+		cwd,
+		Array.from(readOnlyMounts.entries(), ([guest, host]) => ({ guest, host })),
+	);
 	let mcpRuntime: Awaited<ReturnType<typeof connectMcpServers>> | undefined;
 	const builtinTools = createHeadlessTools({
 		cwd,
