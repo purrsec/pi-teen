@@ -14,7 +14,7 @@ This deployment runs inside the `pi-teen` harness. Apply these overrides before 
    - In-VM native tools for the x86-64 workspace binary `bin/target`: `objdump -d -M intel`, `readelf -h -S`, `gdb`, `nm`, `strings`, `python3` (z3, sympy) — plus plain execution of `bin/target` with test arguments.
    - Firmware targets (`fw.bin` / `fw.elf`): `file`, `readelf`, `strings -t x`, `xxd` — identification tasks only.
 2. **Connection & recovery sections of this skill do not apply** — no `rea setup`, `rea doctor`, `npx rea-agents`, or marketplace plugin exists here. Skip every setup/repair ladder; go straight to the methodology (evidence workflows, runtime observation, native-and-artifacts).
-3. **Reference files of this skill are mounted read-only in the VM at `/tmp/skills/rea/references/`** — read them with the `read` tool when this skill points to one (e.g. `native-and-artifacts.md`, `evidence-workflows.md`).
+3. **Reference files of this skill are mounted read-only in the VM at `skills/rea/references/` (inside the workspace)** — read them with the `read` tool when this skill points to one (e.g. `native-and-artifacts.md`, `evidence-workflows.md`).
 4. **Deliverables follow the task prompt** (`reconstructed.c`, `audit.json`, ...) — REA's AgentEnv bundles do not exist here.
 
 The methodology sections of this skill (evidence discipline, runtime observation, artifact analysis) apply unchanged.

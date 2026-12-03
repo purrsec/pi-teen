@@ -9,7 +9,7 @@ This deployment runs inside the `pi-teen` harness:
 
 1. **Deliverables follow the task prompt** (`audit_report.json`, patches in `src/`, `NO_VULN` conclusions) — the six-phase full-audit workflow and `report-schema.json` artifacts apply as methodology, not as output format. Do not create the audit output directory unless the task asks for it.
 2. **Sandbox** — the Gondolin microVM already enforces this skill's execution-safety rules: no network, read-only toolchain, workspace-scoped writes.
-3. **Reference files are mounted read-only at `/tmp/skills/security-audit/references/`** — read them with the `read` tool when this skill points to one (e.g. `ATTACK-CLASSES.md`, `MEMORY-SAFETY-AND-BINARY.md` for C/ELF targets, `WEB-PROTOCOL-AND-AUTH.md`).
+3. **Reference files are mounted read-only at `skills/security-audit/references/` (inside the workspace)** — read them with the `read` tool when this skill points to one (e.g. `ATTACK-CLASSES.md`, `MEMORY-SAFETY-AND-BINARY.md` for C/ELF targets, `WEB-PROTOCOL-AND-AUTH.md`).
 4. **Verify claims mechanically** — reproduce suspected input-validation or arithmetic bugs with a small script (`python3`/z3) or test before reporting.
 
 # Security Audit
