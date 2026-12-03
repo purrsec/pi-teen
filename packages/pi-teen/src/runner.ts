@@ -4,7 +4,12 @@ import { basename, dirname, join, resolve } from "node:path";
 import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
 import { type AssistantMessageEvent, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
-import { type McpServerYamlConfig, type PiTeenConfig, resolveTaskTeacher, type TaskSpec } from "./config.ts";
+import {
+	type PiTeenConfig,
+	resolveTaskTeacher,
+	selectTaskMcpServers,
+	type TaskSpec,
+} from "./config.ts";
 import { connectMcpServers } from "./mcp.ts";
 import { buildTeacherModel } from "./model.ts";
 import { recordTaskOutput, type TaskRunOutcome, type VerifierResult } from "./recorder.ts";
@@ -52,31 +57,6 @@ function runExternalVerifier(command: string, workspaceDir: string, timeoutMs = 
 			});
 		});
 	});
-}
-
-function mergeTaskMcpEnv(
-	servers: Record<string, McpServerYamlConfig>,
-	taskEnv?: Record<string, string>,
-): Record<string, McpServerYamlConfig> {
-	if (!taskEnv || Object.keys(taskEnv).length === 0) {
-		return servers;
-	}
-	const merged: Record<string, McpServerYamlConfig> = {};
-	for (const [serverName, serverCfg] of Object.entries(servers)) {
-		const transportKind = serverCfg.transport ?? (serverCfg.url ? "http" : "stdio");
-		if (transportKind === "stdio") {
-			merged[serverName] = {
-				...serverCfg,
-				env: {
-					...(serverCfg.env ?? {}),
-					...taskEnv,
-				},
-			};
-		} else {
-			merged[serverName] = serverCfg;
-		}
-	}
-	return merged;
 }
 
 function copySkillDir(src: string, dst: string): void {
@@ -269,7 +249,7 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 	let mcpToolsCount = 0;
 
 	try {
-		const taskMcpServers = mergeTaskMcpEnv(cfg.agent.mcp_servers, task.mcp_env);
+		const taskMcpServers = selectTaskMcpServers(cfg.agent.mcp_servers, task);
 		mcpRuntime = await connectMcpServers(taskMcpServers);
 		mcpToolsCount = mcpRuntime.tools.length;
 		const allTools = [...builtinTools, ...mcpRuntime.tools];

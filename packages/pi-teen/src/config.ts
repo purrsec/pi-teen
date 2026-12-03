@@ -136,6 +136,10 @@ export interface TaskSpec {
 	verifier?: string;
 	/** Per-task environment variables merged into stdio MCP servers (never placed inside workspace) */
 	mcp_env?: Record<string, string>;
+	/** Optional allowlist of configured MCP server names to attach for this task (e.g. ["re", "web"]) */
+	mcp_servers?: string[];
+	/** Optional denylist of configured MCP server names to exclude for this task (e.g. ["web"]) */
+	disable_mcp?: string[];
 	/** Private metadata stored only in manifest/oracle logs (never shown to agent) */
 	meta?: Record<string, unknown>;
 }
@@ -186,6 +190,39 @@ export function resolveTaskTeacher(
 		);
 	}
 	return { profile: requested, teacher: found };
+}
+
+/**
+ * Filter configured MCP servers for a specific task (`mcp_servers` allowlist and/or `disable_mcp` denylist)
+ * and merge any per-task `mcp_env` variables into remaining stdio servers.
+ */
+export function selectTaskMcpServers(
+	servers: Record<string, McpServerYamlConfig>,
+	task: Pick<TaskSpec, "mcp_servers" | "disable_mcp" | "mcp_env">,
+): Record<string, McpServerYamlConfig> {
+	const allow = task.mcp_servers ? new Set(task.mcp_servers) : undefined;
+	const deny = task.disable_mcp ? new Set(task.disable_mcp) : undefined;
+	const taskEnv = task.mcp_env;
+	const hasEnv = Boolean(taskEnv && Object.keys(taskEnv).length > 0);
+	const out: Record<string, McpServerYamlConfig> = {};
+
+	for (const [serverName, serverCfg] of Object.entries(servers)) {
+		if (allow && !allow.has(serverName)) continue;
+		if (deny?.has(serverName)) continue;
+		const transportKind = serverCfg.transport ?? (serverCfg.url ? "http" : "stdio");
+		if (hasEnv && transportKind === "stdio") {
+			out[serverName] = {
+				...serverCfg,
+				env: {
+					...(serverCfg.env ?? {}),
+					...taskEnv,
+				},
+			};
+		} else {
+			out[serverName] = serverCfg;
+		}
+	}
+	return out;
 }
 
 /** Plain `${VAR}` reference, no default. */
