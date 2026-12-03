@@ -8,6 +8,7 @@ import { type McpServerYamlConfig, type PiTeenConfig, resolveTaskTeacher, type T
 import { connectMcpServers } from "./mcp.ts";
 import { buildTeacherModel } from "./model.ts";
 import { recordTaskOutput, type TaskRunOutcome, type VerifierResult } from "./recorder.ts";
+import { createPausableDeadline } from "./deadline.ts";
 import { createTaskSandbox } from "./sandbox.ts";
 import { runProfileQueue } from "./scheduler.ts";
 import { formatSkillsSection, loadSkills } from "./skills.ts";
@@ -123,12 +124,15 @@ function streamSimpleWithRetry(
 	context: Parameters<typeof streamSimple>[1],
 	options: Parameters<typeof streamSimple>[2],
 	taskLabel: string,
+	onProviderWait?: (waiting: boolean) => void,
 ) {
 	const outer = createAssistantMessageEventStream();
 
 	void (async () => {
 		const maxAttempts = RETRY_DELAYS_MS.length + 1;
 		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+			// Provider queue time (429/503 wait, TTFT) is not agent work: freeze the budget.
+			onProviderWait?.(true);
 			const inner = streamSimple(model, context, options);
 			const buffered: AssistantMessageEvent[] = [];
 			let flushed = false;
@@ -143,6 +147,7 @@ function streamSimpleWithRetry(
 								retryError = errMsg;
 								break;
 							}
+							onProviderWait?.(false);
 							for (const b of buffered) outer.push(b);
 							outer.push(ev);
 							outer.end();
@@ -158,6 +163,7 @@ function streamSimpleWithRetry(
 							ev.type === "done"
 						) {
 							flushed = true;
+							onProviderWait?.(false);
 							for (const b of buffered) outer.push(b);
 							buffered.length = 0;
 							if (ev.type === "done") {
@@ -178,6 +184,7 @@ function streamSimpleWithRetry(
 				if (!flushed && attempt < maxAttempts && !options?.signal?.aborted && isRetryableStreamError(errMsg)) {
 					retryError = errMsg;
 				} else {
+					onProviderWait?.(false);
 					const fallback = await inner.result().catch(() => undefined);
 					if (fallback) {
 						outer.push({ type: "error", reason: "error", error: fallback });
@@ -204,6 +211,7 @@ function streamSimpleWithRetry(
 			}
 
 			// Stream finished cleanly without explicit done/error
+			onProviderWait?.(false);
 			for (const b of buffered) outer.push(b);
 			outer.end();
 			return;
@@ -268,6 +276,14 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 		const model = buildTeacherModel(teacher);
 		const maxTurns = task.max_turns ?? cfg.agent.max_turns;
 		const timeoutMs = (task.timeout_s ?? cfg.agent.timeout_s) * 1000;
+		const deadline = createPausableDeadline(timeoutMs, () => {
+			timedOut = true;
+			agent.abort();
+		});
+		const onProviderWait = (waiting: boolean) => {
+			if (waiting) deadline.pause();
+			else deadline.resume();
+		};
 
 		const agent = new Agent({
 			initialState: {
@@ -286,6 +302,7 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 						maxTokens: teacher.max_tokens,
 					},
 					`${task.id}[${teacherProfile}]`,
+					onProviderWait,
 				),
 			getApiKey: () => teacher.api_key,
 			finishTurn: () => {
@@ -301,10 +318,7 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 			events.push(ev);
 		});
 
-		const timer = setTimeout(() => {
-			timedOut = true;
-			agent.abort();
-		}, timeoutMs);
+		deadline.start();
 
 		try {
 			await agent.prompt(task.prompt);
@@ -316,7 +330,13 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 				runError = err instanceof Error ? err.message : String(err);
 			}
 		} finally {
-			clearTimeout(timer);
+			deadline.stop();
+			const excluded = deadline.pausedMs();
+			if (excluded > 1_000) {
+				console.error(
+					`[pi-teen] ${task.id}[${teacherProfile}] provider queue excluded from timeout: ${(excluded / 1000).toFixed(1)}s`,
+				);
+			}
 			messages = agent.state.messages;
 		}
 	} catch (err) {
