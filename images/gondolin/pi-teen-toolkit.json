@@ -16,7 +16,8 @@
     "ELAN_HOME": "/opt/elan-home",
     "LEAN_PATH": "/opt/lean-4.36.0/lib/lean",
     "SOLCX_BINARY_DIR": "/usr/local/lib/solcx",
-    "FOUNDRY_SOLC": "/usr/local/bin/solc"
+    "SOLCX_BINARY_PATH": "/usr/local/lib/solcx",
+    "XDG_DATA_HOME": "/opt"
   },
   "alpine": {
     "version": "3.23.7",
@@ -84,7 +85,7 @@
   },
   "rootfs": {
     "label": "gondolin-root",
-    "sizeMb": 4600
+    "sizeMb": 6144
   },
   "postBuild": {
     "copy": [
@@ -97,13 +98,12 @@
       "mkdir -p /data /workspace /var/tmp /mnt /media /etc/gondolin/mitm /run/gondolin",
       "set -eu",
       "pip install --no-cache-dir --break-system-packages py-solc-x",
-      "mkdir -p /usr/local/lib/solcx /usr/local/bin",
-      "if ! curl -sSfL -o /usr/local/lib/solcx/solc-v0.8.30 https://github.com/ethereum/solidity/releases/download/v0.8.30/solc-static-linux; then curl -sSfL -o /usr/local/lib/solcx/solc-v0.8.30 https://github.com/ethereum/solidity/releases/download/v0.8.28/solc-static-linux; fi",
-      "chmod +x /usr/local/lib/solcx/solc-v*",
-      "ln -sf /usr/local/lib/solcx/solc-v0.8.30 /usr/local/bin/solc",
-      "curl -sSfL -o /usr/local/lib/solcx/solc-v0.7.3 https://github.com/ethereum/solidity/releases/download/v0.7.3/solc-static-linux",
-      "chmod +x /usr/local/lib/solcx/solc-v0.7.3",
-      "ln -sf /usr/local/lib/solcx/solc-v0.7.3 /usr/local/bin/solc-0.7.3",
+      "mkdir -p /usr/local/lib/solcx /usr/local/bin /opt/svm /home/user /home/bored-user",
+      "python3 -c \"import json, os, urllib.request; meta = json.loads(urllib.request.urlopen('https://binaries.soliditylang.org/linux-amd64/list.json').read()); rel = meta['releases']; vers = ['0.4.11','0.4.13','0.4.15','0.4.16','0.4.17','0.4.18','0.4.19','0.4.20','0.4.21','0.4.22','0.4.23','0.4.24','0.4.25','0.4.26','0.5.0','0.5.1','0.5.2','0.5.3','0.5.4','0.5.10','0.5.12','0.5.16','0.5.17','0.6.0','0.6.2','0.6.5','0.6.6','0.6.7','0.6.8','0.6.10','0.6.11','0.6.12','0.7.0','0.7.3','0.7.4','0.7.5','0.7.6','0.8.0','0.8.1','0.8.2','0.8.4','0.8.6','0.8.7','0.8.8','0.8.9','0.8.10','0.8.11','0.8.12','0.8.13','0.8.14','0.8.15','0.8.16','0.8.17','0.8.18','0.8.19','0.8.20','0.8.21','0.8.22','0.8.23','0.8.24','0.8.25','0.8.26','0.8.27','0.8.28','0.8.29','0.8.30','0.8.31','0.8.33','0.8.34']; [urllib.request.urlretrieve('https://binaries.soliditylang.org/linux-amd64/' + rel[v], '/usr/local/lib/solcx/solc-v' + v) for v in vers if v in rel]\"",
+      "chmod 755 /usr/local/lib/solcx/solc-v*",
+      "for f in /usr/local/lib/solcx/solc-v*; do v=\"${f##*/solc-v}\"; mkdir -p \"/opt/svm/$v\"; ln -sfn \"$f\" \"/opt/svm/$v/solc-$v\"; done",
+      "ln -sfn /usr/local/lib/solcx /home/user/.solcx && ln -sfn /usr/local/lib/solcx /home/bored-user/.solcx",
+      "ln -sf /usr/local/lib/solcx/solc-v0.8.30 /usr/local/bin/solc && ln -sf /usr/local/lib/solcx/solc-v0.7.3 /usr/local/bin/solc-0.7.3",
       "FOUNDRY_VER=v1.10.1; curl -sSfL -o /tmp/foundry.tgz https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VER}/foundry_${FOUNDRY_VER}_alpine_amd64.tar.gz && tar xzf /tmp/foundry.tgz -C /usr/local/bin && rm /tmp/foundry.tgz",
       "LEAN_VER=4.36.0; mkdir -p /opt && curl -sSfL -o /tmp/lean.tar.zst https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst && zstd -dc /tmp/lean.tar.zst | tar x -C /opt && rm /tmp/lean.tar.zst",
       "mv /opt/lean-4.36.0-linux /opt/lean-4.36.0",
@@ -119,7 +119,7 @@
       "ln -sf /opt/elan-home/bin/lean /usr/local/bin/lean.elan",
       "ln -sf /opt/elan-home/bin/lake /usr/local/bin/lake.elan",
       "ln -sf /opt/elan-home/bin/elan /usr/local/bin/elan",
-      "printf 'export HOME=${HOME:-/root}\\nexport TMPDIR=/tmp\\nexport CARGO_HOME=/tmp/.cargo-home\\nexport GOPATH=/tmp/gopath\\nexport GOCACHE=/tmp/gocache\\nexport GOMODCACHE=/tmp/gopath/pkg/mod\\nexport GOTMPDIR=/tmp\\nexport GOFLAGS=-mod=mod\\nexport GOPROXY=off\\nexport GOTOOLCHAIN=local\\nexport ELAN_HOME=/opt/elan-home\\nexport SOLCX_BINARY_DIR=/root/.solcx\\n' > /etc/profile.d/00-toolkit-env.sh",
+      "printf 'export HOME=${HOME:-/root}\\nexport TMPDIR=/tmp\\nexport CARGO_HOME=/tmp/.cargo-home\\nexport GOPATH=/tmp/gopath\\nexport GOCACHE=/tmp/gocache\\nexport GOMODCACHE=/tmp/gopath/pkg/mod\\nexport GOTMPDIR=/tmp\\nexport GOFLAGS=-mod=mod\\nexport GOPROXY=off\\nexport GOTOOLCHAIN=local\\nexport ELAN_HOME=/opt/elan-home\\nexport XDG_DATA_HOME=/opt\\nexport SOLCX_BINARY_DIR=/usr/local/lib/solcx\\nexport SOLCX_BINARY_PATH=/usr/local/lib/solcx\\n[ -e /root/.svm ] || ln -sfn /opt/svm /root/.svm 2>/dev/null || true\\n[ -e /root/.solcx ] || ln -sfn /usr/local/lib/solcx /root/.solcx 2>/dev/null || true\\n' > /etc/profile.d/00-toolkit-env.sh",
       "chmod 0644 /etc/profile.d/00-toolkit-env.sh",
       "cd /opt/smoke/build/go && GOPATH=/tmp/gopath GOCACHE=/tmp/gocache GOFLAGS=-mod=mod GOPROXY=off go build ./...",
       "find /opt/lean-4.36.0/lib/lean -type f \\( -name '*.c' -o -name '*.o' -o -name '*.ilean' -o -name '*.trace' -o -name '*.hash' -o -name '*.a' -o -name '*.olean.sig' -o -name '*.olean.ir' \\) -delete",
