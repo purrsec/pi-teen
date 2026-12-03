@@ -53,6 +53,8 @@ function deterministicDropout(taskId: string, seed: number, rate: number): boole
 	return u < rate;
 }
 
+const MUTATING_TOOLS = new Set(["write", "edit"]);
+
 export function detectToolLoop(messages: AgentMessage[], maxRepeats: number): {
 	totalToolCalls: number;
 	effectiveToolCalls: number;
@@ -60,6 +62,10 @@ export function detectToolLoop(messages: AgentMessage[], maxRepeats: number): {
 	maxRepeatCount: number;
 	isLoop: boolean;
 } {
+	// Track repeated identical calls within the same "no-mutation" window:
+	// a `write` or `edit` changes workspace state, so re-running e.g. `lean solution.lean`,
+	// `forge test`, or `gcc` after an edit is legitimate iterative debugging, not a loop.
+	// Identical repeated `write`/`edit` calls themselves remain tracked so stuck edits still trip.
 	const counts = new Map<string, number>();
 	let total = 0;
 	let effective = 0;
@@ -78,9 +84,17 @@ export function detectToolLoop(messages: AgentMessage[], maxRepeats: number): {
 				effective++;
 			}
 			const sig = `${block.name}:${JSON.stringify(block.arguments)}`;
-			const next = (counts.get(sig) ?? 0) + 1;
-			counts.set(sig, next);
-			if (next > maxSeen) maxSeen = next;
+			if (MUTATING_TOOLS.has(block.name)) {
+				const prevSame = counts.get(sig) ?? 0;
+				counts.clear();
+				const next = prevSame + 1;
+				counts.set(sig, next);
+				if (next > maxSeen) maxSeen = next;
+			} else {
+				const next = (counts.get(sig) ?? 0) + 1;
+				counts.set(sig, next);
+				if (next > maxSeen) maxSeen = next;
+			}
 		}
 	}
 

@@ -70,6 +70,18 @@ function copySkillDir(src: string, dst: string): void {
 }
 
 const RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 24_000, 45_000];
+const lastRequestStartByProfile = new Map<string, number>();
+
+async function paceProfileRequest(profile: string, minIntervalMs: number | undefined, signal?: AbortSignal): Promise<void> {
+	if (!minIntervalMs || minIntervalMs <= 0) return;
+	const now = Date.now();
+	const last = lastRequestStartByProfile.get(profile) ?? 0;
+	const waitMs = last + minIntervalMs - now;
+	if (waitMs > 0) {
+		await sleepAbortable(waitMs, signal);
+	}
+	lastRequestStartByProfile.set(profile, Date.now());
+}
 const RETRYABLE_ERROR_RE =
 	/\b(429|502|503|504)\b|overloaded|rate[_\s-]?limit|too many requests|max_wait_ms|temporarily unavailable|bad gateway|gateway timeout|econnreset|etimedout|fetch failed|socket hang up|network error/i;
 
@@ -105,14 +117,24 @@ function streamSimpleWithRetry(
 	options: Parameters<typeof streamSimple>[2],
 	taskLabel: string,
 	onProviderWait?: (waiting: boolean) => void,
+	pace?: { profile: string; minIntervalMs?: number },
 ) {
 	const outer = createAssistantMessageEventStream();
 
 	void (async () => {
 		const maxAttempts = RETRY_DELAYS_MS.length + 1;
 		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-			// Provider queue time (429/503 wait, TTFT) is not agent work: freeze the budget.
+			// Provider queue time (pacing, 429/503 wait, TTFT) is not agent work: freeze the budget.
 			onProviderWait?.(true);
+			if (pace?.minIntervalMs) {
+				try {
+					await paceProfileRequest(pace.profile, pace.minIntervalMs, options?.signal);
+				} catch {
+					onProviderWait?.(false);
+					outer.end();
+					return;
+				}
+			}
 			const inner = streamSimple(model, context, options);
 			const buffered: AssistantMessageEvent[] = [];
 			let flushed = false;
@@ -283,6 +305,7 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 					},
 					`${task.id}[${teacherProfile}]`,
 					onProviderWait,
+					{ profile: teacherProfile, minIntervalMs: teacher.min_request_interval_ms },
 				),
 			getApiKey: () => teacher.api_key,
 			finishTurn: () => {

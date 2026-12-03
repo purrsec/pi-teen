@@ -29,6 +29,8 @@ export interface TeacherConfig {
 	context_window: number;
 	/** Optional per-endpoint max concurrent tasks (useful to stay under provider RPM limits) */
 	max_concurrency?: number;
+	/** Optional minimum delay in ms between consecutive LLM requests on this teacher profile */
+	min_request_interval_ms?: number;
 	/** Extra HTTP headers sent to the teacher endpoint */
 	headers?: Record<string, string>;
 	/** OpenAI-compatible protocol tweaks (supportsDeveloperRole, maxTokensField, thinkingFormat, etc.) */
@@ -302,6 +304,13 @@ function parseTeacherConfig(
 		throw new Error(`Invalid ${label}.max_concurrency: expected a positive integer`);
 	}
 	const maxConcurrency = rawMaxConc ?? defaults?.max_concurrency;
+	const rawMinInterval =
+		raw.min_request_interval_ms === undefined ? undefined : Number(raw.min_request_interval_ms);
+	if (rawMinInterval !== undefined && (!Number.isFinite(rawMinInterval) || rawMinInterval < 0)) {
+		throw new Error(`Invalid ${label}.min_request_interval_ms: expected a non-negative number`);
+	}
+	const minRequestIntervalMs =
+		rawMinInterval !== undefined ? Math.floor(rawMinInterval) : defaults?.min_request_interval_ms;
 	return {
 		provider:
 			typeof raw.provider === "string" && raw.provider.trim()
@@ -322,6 +331,7 @@ function parseTeacherConfig(
 		max_tokens: typeof raw.max_tokens === "number" ? raw.max_tokens : (defaults?.max_tokens ?? 8192),
 		context_window: typeof raw.context_window === "number" ? raw.context_window : (defaults?.context_window ?? 131072),
 		max_concurrency: maxConcurrency,
+		min_request_interval_ms: minRequestIntervalMs,
 		headers:
 			raw.headers && typeof raw.headers === "object"
 				? (raw.headers as Record<string, string>)
