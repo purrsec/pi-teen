@@ -96,7 +96,8 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 	const readOnlyMounts = new Map<string, string>();
 	for (const skill of skills) {
 		const dir = dirname(skill.filePath);
-		readOnlyMounts.set(basename(dir) === "skills" ? "/skills" : `/skills/${basename(dir)}`, dir);
+		// sous /tmp (tmpfs inscriptible de la VM) : un bind sur /skills échouerait (rootfs readonly, /skills absent)
+		readOnlyMounts.set(basename(dir) === "skills" ? "/tmp/skills" : `/tmp/skills/${basename(dir)}`, dir);
 	}
 
 	const sandbox = await createTaskSandbox(
