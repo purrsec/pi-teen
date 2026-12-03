@@ -9,6 +9,7 @@ import { connectMcpServers } from "./mcp.ts";
 import { buildTeacherModel } from "./model.ts";
 import { recordTaskOutput, type TaskRunOutcome, type VerifierResult } from "./recorder.ts";
 import { createTaskSandbox } from "./sandbox.ts";
+import { runProfileQueue } from "./scheduler.ts";
 import { formatSkillsSection, loadSkills } from "./skills.ts";
 import { createHeadlessTools } from "./tools.ts";
 
@@ -400,24 +401,24 @@ export async function runBatch(cfg: PiTeenConfig, tasks: TaskSpec[]): Promise<Ta
 	}
 
 	const outcomes: TaskRunOutcome[] = [];
-	let nextIdx = 0;
-	const concurrency = Math.max(1, cfg.batch.concurrency);
+	const totalPending = pending.length;
+	const globalConcurrency = Math.max(1, cfg.batch.concurrency);
 
-	const worker = async () => {
-		while (true) {
-			const idx = nextIdx++;
-			if (idx >= pending.length) return;
-			const task = pending[idx];
-			const routed = resolveTaskTeacher(cfg, task);
-			console.error(`[pi-teen] [${idx + 1}/${pending.length}] START ${task.id} (teacher=${routed.profile}:${routed.teacher.model})`);
+	// Profile-aware queue so a per-endpoint `max_concurrency` cap (e.g. blue=2 on NVIDIA NIM)
+	// never stalls workers that can pull from another profile (e.g. red=4).
+	const queue = pending.map((task) => ({ task, routed: resolveTaskTeacher(cfg, task) }));
+	await runProfileQueue(
+		queue,
+		globalConcurrency,
+		({ routed }) => routed.profile,
+		({ routed }) => routed.teacher.max_concurrency ?? globalConcurrency,
+		async ({ task, routed }, seq) => {
+			console.error(`[pi-teen] [${seq}/${totalPending}] START ${task.id} (teacher=${routed.profile}:${routed.teacher.model})`);
 			const out = await runSingleTask(cfg, task);
 			outcomes.push(out);
-			console.error(
-				`[pi-teen] [${idx + 1}/${pending.length}] DONE  ${task.id} teacher=${out.teacherProfile ?? routed.profile} status=${out.status} turns=${out.turns} tools=${out.toolCalls} sft=${out.exportedToSft} (${(out.durationMs / 1000).toFixed(1)}s)`,
-			);
-		}
-	};
+			console.error(`[pi-teen] [${seq}/${totalPending}] DONE  ${task.id} teacher=${out.teacherProfile ?? routed.profile} status=${out.status} turns=${out.turns} tools=${out.toolCalls} sft=${out.exportedToSft} (${(out.durationMs / 1000).toFixed(1)}s)`);
+		},
+	);
 
-	await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, pending.length)) }, () => worker()));
 	return outcomes;
 }

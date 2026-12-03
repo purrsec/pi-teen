@@ -27,6 +27,8 @@ export interface TeacherConfig {
 	max_tokens: number;
 	/** Context window size */
 	context_window: number;
+	/** Optional per-endpoint max concurrent tasks (useful to stay under provider RPM limits) */
+	max_concurrency?: number;
 	/** Extra HTTP headers sent to the teacher endpoint */
 	headers?: Record<string, string>;
 	/** OpenAI-compatible protocol tweaks (supportsDeveloperRole, maxTokensField, thinkingFormat, etc.) */
@@ -258,6 +260,11 @@ function parseTeacherConfig(
 				? raw.api_key
 				: undefined
 			: defaults?.api_key;
+	const rawMaxConc = raw.max_concurrency === undefined ? undefined : Number(raw.max_concurrency);
+	if (rawMaxConc !== undefined && (!Number.isInteger(rawMaxConc) || rawMaxConc < 1)) {
+		throw new Error(`Invalid ${label}.max_concurrency: expected a positive integer`);
+	}
+	const maxConcurrency = rawMaxConc ?? defaults?.max_concurrency;
 	return {
 		provider:
 			typeof raw.provider === "string" && raw.provider.trim()
@@ -277,6 +284,7 @@ function parseTeacherConfig(
 		temperature: typeof raw.temperature === "number" ? raw.temperature : (defaults?.temperature ?? 0.2),
 		max_tokens: typeof raw.max_tokens === "number" ? raw.max_tokens : (defaults?.max_tokens ?? 8192),
 		context_window: typeof raw.context_window === "number" ? raw.context_window : (defaults?.context_window ?? 131072),
+		max_concurrency: maxConcurrency,
 		headers:
 			raw.headers && typeof raw.headers === "object"
 				? (raw.headers as Record<string, string>)
