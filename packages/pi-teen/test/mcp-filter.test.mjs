@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { selectTaskMcpServers } from '../dist/config.js';
+import { buildNetworkGuidance } from '../dist/runner.js';
 
 const baseServers = {
 	re: { transport: 'stdio', command: 'node', args: ['re.js'], env: { GHIDRA_HOME: '/var/lib/ghidra' } },
@@ -33,4 +34,17 @@ test('mcp_servers allowlist restricts to listed servers only', () => {
 test('allowlist and denylist compose (denylist wins)', () => {
 	const out = selectTaskMcpServers(baseServers, { mcp_servers: ['re', 'web'], disable_mcp: ['web'] });
 	assert.deepEqual(Object.keys(out), ['re']);
+});
+
+test('network guidance adapts per task (offline vs web MCP vs open network)', () => {
+	const offline = buildNetworkGuidance('none', ['re', 'evm']);
+	assert.match(offline, /strictly offline/i);
+	assert.doesNotMatch(offline, /mcp__web__/);
+
+	const withWeb = buildNetworkGuidance('none', ['re', 'evm', 'web']);
+	assert.match(withWeb, /mcp__web__/);
+	assert.match(withWeb, /bash sandbox has NO direct internet/i);
+
+	const openNet = buildNetworkGuidance('bridge', ['re', 'evm', 'web']);
+	assert.equal(openNet, '');
 });

@@ -224,6 +224,20 @@ function streamSimpleWithRetry(
 	return outer;
 }
 
+/**
+ * Build concise, accurate network guidance for the task's system prompt so the model never wastes
+ * turns probing blocked DNS/HTTP inside an offline sandbox (`network: none`), while still allowing
+ * host-side `mcp__web__*` tools on tasks where `web` MCP is enabled.
+ */
+export function buildNetworkGuidance(sandboxNetwork: string, activeMcpServerNames: string[]): string {
+	if (sandboxNetwork !== "none") return "";
+	const hasWebMcp = activeMcpServerNames.includes("web");
+	if (hasWebMcp) {
+		return "The bash sandbox has NO direct internet access (network=none). Never run curl, wget, nslookup, dig, or HTTP/DNS probes inside bash; if you need external documentation, use the provided mcp__web__* tools only.";
+	}
+	return "This environment is strictly offline (network=none, no internet or web access). Never waste turns attempting curl, wget, nslookup, dig, external DNS, or HTTP requests; solve the task strictly from local workspace files and available MCP tools.";
+}
+
 export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<TaskRunOutcome> {
 	const t0 = Date.now();
 	const { profile: teacherProfile, teacher } = resolveTaskTeacher(cfg, task);
@@ -231,9 +245,12 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 	const skillPaths = [...cfg.agent.skills, ...(task.skills ?? [])];
 	const skills = loadSkills(skillPaths);
 	const skillBlock = formatSkillsSection(skills, cfg.agent.skill_mode);
+	const taskMcpServers = selectTaskMcpServers(cfg.agent.mcp_servers, task);
+	const networkGuidance = buildNetworkGuidance(cfg.agent.sandbox.network, Object.keys(taskMcpServers));
 
 	const systemPrompt = [
 		cfg.agent.system_prompt ?? DEFAULT_SYSTEM_PROMPT,
+		networkGuidance,
 		cfg.agent.append_system_prompt ?? "",
 		skillBlock,
 	]
@@ -271,7 +288,6 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 	let mcpToolsCount = 0;
 
 	try {
-		const taskMcpServers = selectTaskMcpServers(cfg.agent.mcp_servers, task);
 		mcpRuntime = await connectMcpServers(taskMcpServers);
 		mcpToolsCount = mcpRuntime.tools.length;
 		const allTools = [...builtinTools, ...mcpRuntime.tools];
