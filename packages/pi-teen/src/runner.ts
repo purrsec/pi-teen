@@ -83,7 +83,64 @@ async function paceProfileRequest(profile: string, minIntervalMs: number | undef
 	lastRequestStartByProfile.set(profile, Date.now());
 }
 const RETRYABLE_ERROR_RE =
-	/\b(429|502|503|504)\b|overloaded|rate[_\s-]?limit|too many requests|max_wait_ms|temporarily unavailable|bad gateway|gateway timeout|econnreset|etimedout|fetch failed|socket hang up|network error/i;
+	/\b(429|502|503|504)\b|overloaded|rate[_\s-]?limit|too many requests|max_wait_ms|temporarily unavailable|model is unavailable|service unavailable|internal server error|bad gateway|gateway timeout|request timed out|econnreset|etimedout|fetch failed|socket hang up|network error/i;
+
+const CONTEXT_COMPACT_THRESHOLD_CHARS = 240_000;
+const CONTEXT_KEEP_RECENT_MESSAGES = 12;
+const COMPACTED_TOOL_RESULT_MAX_CHARS = 1_200;
+
+function estimateMessagesChars(messages: Parameters<typeof streamSimple>[1]["messages"]): number {
+	let total = 0;
+	for (const m of messages) {
+		const content = m.content;
+		if (typeof content === "string") {
+			total += content.length;
+		} else if (Array.isArray(content)) {
+			for (const b of content) {
+				if (b.type === "text") total += b.text.length;
+				else if (b.type === "thinking") total += b.thinking.length;
+				else if (b.type === "toolCall") total += JSON.stringify(b.arguments ?? {}).length + b.name.length;
+			}
+		}
+	}
+	return total;
+}
+
+/**
+ * Shallow-compact old oversized `toolResult` messages only when total context size crosses
+ * `maxContextChars` (default 240k chars ≈ 60–75k tokens). Preserves the most recent turns verbatim
+ * and leaves normal-sized sessions completely untouched (preserving KV cache).
+ */
+export function compactContextMessages<T extends Parameters<typeof streamSimple>[1]["messages"]>(
+	messages: T,
+	maxContextChars = CONTEXT_COMPACT_THRESHOLD_CHARS,
+	keepRecent = CONTEXT_KEEP_RECENT_MESSAGES,
+): T {
+	if (messages.length <= keepRecent) return messages;
+	if (estimateMessagesChars(messages) <= maxContextChars) return messages;
+
+	const cutoff = messages.length - keepRecent;
+	const compacted = messages.map((msg, idx) => {
+		if (idx >= cutoff || msg.role !== "toolResult" || !Array.isArray(msg.content)) {
+			return msg;
+		}
+		let changed = false;
+		const newContent = msg.content.map((block) => {
+			if (block.type !== "text" || block.text.length <= COMPACTED_TOOL_RESULT_MAX_CHARS) {
+				return block;
+			}
+			changed = true;
+			const head = Math.floor(COMPACTED_TOOL_RESULT_MAX_CHARS * 0.65);
+			const tail = COMPACTED_TOOL_RESULT_MAX_CHARS - head;
+			return {
+				...block,
+				text: `${block.text.slice(0, head)}\n... [earlier tool output compacted: ${block.text.length - COMPACTED_TOOL_RESULT_MAX_CHARS} chars omitted] ...\n${block.text.slice(-tail)}`,
+			};
+		});
+		return changed ? { ...msg, content: newContent } : msg;
+	});
+	return compacted as T;
+}
 
 function isRetryableStreamError(msg: string | undefined): boolean {
 	return Boolean(msg && RETRYABLE_ERROR_RE.test(msg));
@@ -313,7 +370,7 @@ export async function runSingleTask(cfg: PiTeenConfig, task: TaskSpec): Promise<
 			streamFn: (m, ctx, opts) =>
 				streamSimpleWithRetry(
 					m,
-					ctx,
+					{ ...ctx, messages: compactContextMessages(ctx.messages) },
 					{
 						...opts,
 						temperature: teacher.temperature,

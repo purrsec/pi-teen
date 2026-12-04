@@ -15,6 +15,44 @@ export interface ActiveMcpRuntime {
 	close(): Promise<void>;
 }
 
+const MAX_MCP_TOOL_OUTPUT_CHARS = 24_000;
+
+function truncateMcpText(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	const head = Math.floor(maxChars * 0.65);
+	const tail = Math.max(0, maxChars - head);
+	return `${text.slice(0, head)}\n\n... [truncated MCP output: ${text.length - maxChars} chars omitted] ...\n\n${text.slice(-tail)}`;
+}
+
+/**
+ * Cap total text emitted by a single MCP tool call (default 24k chars) so huge
+ * tx traces / contract bundles / web extracts cannot overflow the model context window.
+ */
+export function truncateMcpContent(
+	items: (TextContent | ImageContent)[],
+	maxTotalChars = MAX_MCP_TOOL_OUTPUT_CHARS,
+): (TextContent | ImageContent)[] {
+	let remaining = Math.max(200, maxTotalChars);
+	const out: (TextContent | ImageContent)[] = [];
+	for (const item of items) {
+		if (item.type !== "text") {
+			out.push(item);
+			continue;
+		}
+		if (remaining <= 0) {
+			continue;
+		}
+		if (item.text.length <= remaining) {
+			out.push(item);
+			remaining -= item.text.length;
+		} else {
+			out.push({ ...item, text: truncateMcpText(item.text, remaining) });
+			remaining = 0;
+		}
+	}
+	return out;
+}
+
 /**
  * Connect all MCP servers configured in pi-teen.yaml (stdio or Streamable HTTP)
  * and expose their discovered tools as native Pi AgentTool instances.
@@ -77,11 +115,12 @@ export async function connectMcpServers(
 						timeoutMs: cfg.timeout_ms ?? 60_000,
 					});
 					const converted = (await toMcpModelContent(serverName, res)) as (TextContent | ImageContent)[];
+					const rawContent: (TextContent | ImageContent)[] =
+						converted.length > 0
+							? converted
+							: [{ type: "text", text: JSON.stringify(res.structuredContent ?? {}) }];
 					return {
-						content:
-							converted.length > 0
-								? converted
-								: [{ type: "text", text: JSON.stringify(res.structuredContent ?? {}) }],
+						content: truncateMcpContent(rawContent),
 						details: { server: serverName, tool: tool.name, isError: Boolean(res.isError) },
 						isError: Boolean(res.isError),
 					};
